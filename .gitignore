@@ -1,0 +1,6 @@
+# git clones of other people's plugins, and the file "rexdiff install" writes (see mac/init.lua)
+/rex-image-paste/
+/rex-plugins/
+/rexdiff_toggle.lua
+__pycache__/
+.DS_Store

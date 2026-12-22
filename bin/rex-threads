@@ -1,0 +1,334 @@
+#!/bin/zsh
+# rex-threads — the threads half of the rex-find picker: every Claude Code /
+# Codex thread atuin knows about, on every synced machine, marked live when it
+# runs in a Rex pane.
+#   rex-threads --list
+#       print one row per top-level thread, newest first, in the picker's
+#       shared 11-field layout:
+#         thread TAB host TAB sid TAB bid TAB wid TAB 0 TAB atuin_id TAB
+#         host col(7) TAB "<harness> <age>"(16) TAB live mark(24) TAB title
+#       Live marks come from the cached live table; a fresh --probe is then
+#       started in the background for next time.
+#   rex-threads --probe [LABEL]
+#       ask every host in the host map (or just LABEL), in parallel, which
+#       agents run there (rex-threads-procs). An agent is live when it carries
+#       the REX_SESSION/REX_BLOCK of the pane it was started in, else
+#       elsewhere. Rewrite the live table (its wid is "-"; --lookup resolves
+#       it). Hosts that do not answer within ~5 s keep their previous rows.
+#       With LABEL, print that host's fresh rows; exit 2 if it did not
+#       answer.
+#   rex-threads --lookup ATUIN_ID
+#       print  state TAB host TAB sid TAB wid TAB bid TAB cwd TAB harness
+#       for one thread, from a fresh probe of its host (wid from one
+#       `rex block inspect` of its pane, "-" if that fails). state is live,
+#       elsewhere (running outside a Rex pane; also when the host did not
+#       answer but the live table still has the thread), idle (not running),
+#       unreachable (the host did not answer, nothing cached) or unknown-host
+#       (its atuin host id is not in the host map; host is then that full id).
+#   rex-threads --open ATUIN_ID
+#       where Enter on a thread row goes: print  host TAB sid TAB wid TAB bid
+#       for rex-find's show(), or exit 1 with the reason on stderr (after a
+#       key, so it can be read). A live thread is its pane. An idle one is
+#       resumed (atuin threads resume, run on its own host) in a new window
+#       of that host's session labeled atuin-agent (created with it as its
+#       first window if missing). One running outside Rex, or in a pane
+#       whose window can't be found, asks first: "Start a second copy?
+#       [y/N]"; an unreachable one asks "couldn't check <host> for a running
+#       copy. Start it anyway? [y/N]".
+# Files: host map ~/.config/rex-local/threads_hosts.tsv (atuin host id TAB rex label,
+# "local" for this Mac); live table $TMPDIR/rex-threads/live.tsv
+# (host TAB harness TAB session_id TAB live|elsewhere TAB sid TAB wid TAB bid).
+# Test overrides: REX_THREADS_JSON (ndjson instead of atuin), REX_THREADS_HOSTS,
+# REX_THREADS_LIVE, REX_THREADS_NOW (epoch seconds), REX_THREADS_NOPROBE=1,
+# REX_THREADS_EXEC (the rex_exec.lua that runs the probe on other hosts),
+# REX_THREADS_DRYRUN=1 (--open prints the rex commands it would run instead),
+# REX_THREADS_LS_JSON (dry run: the target host's `rex ls --json` output).
+emulate -L zsh
+setopt pipefail extendedglob
+# Rex overlays start with a bare PATH; atuin lives in cargo's bin, jq and
+# gtimeout in Homebrew's.
+path=(~/.local/share/cargo/bin /opt/homebrew/bin ${REX_BIN_DIR:+$REX_BIN_DIR} $path)
+zmodload zsh/datetime
+
+# Installed in ~/.config/rex/bin; itself and rex-threads-procs are found
+# relative to this script, not through PATH.
+self=${0:A}
+procs=${0:A:h}/rex-threads-procs
+exec_lua=${REX_THREADS_EXEC:-~/.config/rex/mac/rex_exec.lua}
+hosts_file=${REX_THREADS_HOSTS:-~/.config/rex-local/threads_hosts.tsv}
+live_file=${REX_THREADS_LIVE:-${TMPDIR:-/tmp}/rex-threads/live.tsv}
+tab=$'\t'
+TIMEOUT=5   # seconds a host gets to answer a probe
+
+# threads — atuin's thread list as ndjson.
+threads() {
+  if [[ -n $REX_THREADS_JSON ]]; then cat -- $REX_THREADS_JSON
+  else atuin threads list --style ndjson
+  fi
+}
+
+# map — the host map without blank or comment lines.
+map() { [[ -r $hosts_file ]] && grep -v -e '^#' -e '^[[:space:]]*$' -- $hosts_file }
+
+# with_timeout SECS CMD... — run CMD, killed after SECS (exit 124).
+with_timeout() {
+  local s=$1; shift
+  if (( $+commands[gtimeout] )); then gtimeout -k 1 $s "$@"; return
+  elif (( $+commands[timeout] )); then timeout -k 1 $s "$@"; return
+  fi
+  "$@" & local p=$!
+  ( sleep $s; kill $p 2>/dev/null ) &
+  local w=$!
+  wait $p; local rc=$?
+  kill $w 2>/dev/null
+  (( rc > 128 )) && rc=124
+  return $rc
+}
+
+# probe_host LABEL DIR — write DIR/LABEL.rows (live-table rows) and
+# DIR/LABEL.ok if the host answered.
+# Other hosts run rex-threads-procs through Rex, not ssh: rex_exec.lua runs it
+# in a detached block there and hands back its output base64-encoded. It
+# gives up a second before our own timeout, so it can still close the block.
+probe_host() {
+  local label=$1 dir=$2 agents=$2/$1.procs
+  if [[ $label == local ]]; then
+    with_timeout $TIMEOUT zsh $procs >$agents 2>/dev/null </dev/null
+  else
+    REX_EXEC_HOST=$label REX_EXEC_SCRIPT=$procs REX_EXEC_TIMEOUT=$(( TIMEOUT - 1 )) \
+      with_timeout $TIMEOUT rex --autostart=false --timeout 3s do $exec_lua </dev/null 2>/dev/null \
+      | base64 -d >$agents
+  fi || return 0   # no answer: no .ok, previous rows are kept
+  # procs: harness pid session_id rex_session rex_block ("-" when absent)
+  awk -F'\t' -v OFS='\t' -v host=$label '
+    NF >= 3 {
+      if (NF >= 5 && $4 != "-" && $5 != "-") print host, $1, $3, "live", $4, "-", $5
+      else                                    print host, $1, $3, "elsewhere", "-", "-", "-"
+    }' $agents >$dir/$label.rows
+  : >$dir/$label.ok
+}
+
+# probe [LABEL] — see the header.
+probe() {
+  local want=$1 dir label found=0 tmp=
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/rex-threads-probe.XXXXXX") || return 1
+  {
+    for label in ${(f)"$(map | cut -f2)"}; do
+      [[ -z $want || $label == $want ]] || continue
+      found=1
+      probe_host $label $dir &
+    done
+    wait
+    (( found )) || { print -u2 "rex-threads: no host $want in $hosts_file"; return 1 }
+    # New table: fresh rows of hosts that answered, old rows of the others.
+    mkdir -p ${live_file:h}
+    tmp=$live_file.$$.tmp
+    local answered=($dir/*.ok(N:t:r)) rows=($dir/*.rows(N))
+    {
+      if [[ -r $live_file ]]; then
+        awk -F'\t' -v ok="${(j: :)answered}" '
+          BEGIN { n = split(ok, a, " "); for (i = 1; i <= n; i++) skip[a[i]] = 1 }
+          !($1 in skip)' $live_file
+      fi
+      if (( $#rows )); then cat $rows; fi   # a bare `cat` would read stdin
+    } >$tmp
+    mv -f $tmp $live_file
+    if [[ -n $want ]]; then
+      [[ -e $dir/$want.ok ]] || return 2
+      cat $dir/$want.rows
+    fi
+    return 0
+  } always {
+    rm -rf $dir
+    [[ -n $tmp ]] && rm -f $tmp
+  }
+}
+
+# list — see the header.
+list() {
+  local now=${REX_THREADS_NOW:-$EPOCHSECONDS}
+  threads | jq -n -r --arg now $now --rawfile map <(map) \
+    --rawfile live <([[ -r $live_file ]] && cat $live_file) '
+    def fit($w): if length > $w then .[0:$w-1] + "…" else . + (" " * ($w - length)) end;
+    def tsv: split("\n") | map(select(length > 0) | split("\t"));
+    # epoch: an ISO 8601 time as epoch seconds; 0 if missing or malformed.
+    def epoch: try (
+        (.[0:19] + "Z" | fromdateiso8601) as $t
+        | (.[19:] | sub("^\\.[0-9]+"; "")) as $z
+        | if ($z | test("^[+-][0-9][0-9]:[0-9][0-9]$"))
+          then $t - ($z[0:1] + "1" | tonumber) * (($z[1:3] | tonumber) * 3600 + ($z[4:6] | tonumber) * 60)
+          else $t end
+      ) catch 0;
+    def age: if . == 0 then "?" else ($now | tonumber) - . | if . < 60 then "now"
+      elif . < 3600 then "\(. / 60 | floor)m"
+      elif . < 86400 then "\(. / 3600 | floor)h"
+      else "\(. / 86400 | floor)d" end end;
+    def oneline: gsub("[\t\r\n]+"; " ");
+    ($map | tsv | map({key: .[0], value: .[1]}) | from_entries) as $labels
+    | ($live | tsv | map({key: (.[0] + "\t" + .[1] + "\t" + .[2]), value: .}) | from_entries) as $lv
+    | [inputs | select(.parent_kind == null)]
+    | map(($labels[.host // ""] // null) as $label
+          | . + {_label: $label,
+                 _l: (if $label then $lv[$label + "\t" + .harness + "\t" + .session_id] else null end)})
+    # live first, then elsewhere, then the rest; newest first within each
+    | sort_by([(if ._l == null then 2 elif ._l[3] == "live" then 0 else 1 end),
+               -(.updated_at // "" | epoch)]) | .[]
+    | ._label as $label | ._l as $l
+    | (if .harness == "claude-code" then "claude" else .harness end) as $h
+    | (if (.title // "") != "" then .title
+       else (.preview // "") | split("\n")[0] // "" end) as $text
+    | [ "thread", ($label // "?"),
+        (if $l and $l[3] == "live" then $l[4], $l[6], $l[5] else "-", "-", "-" end),
+        "0", .atuin_id,
+        ((if $label then $label else (.host // "?")[0:7] end) | fit(7)),
+        ("\($h) \(.updated_at // "" | epoch | age)" | fit(16)),
+        ((if $l == null then "" elif $l[3] == "live" then "● live" else "◌ elsewhere" end) | fit(24)),
+        ($text | oneline) ]
+    | join("\t")'
+}
+
+# lookup ATUIN_ID — see the header.
+lookup() {
+  local aid=$1 hid harness session cwd label row
+  IFS=$tab read -r hid harness session cwd < <(threads | jq -r --arg id $aid \
+    'select(.atuin_id == $id)
+     | [(.host // "?"), .harness, .session_id, (.cwd // "" | if . == "" then "-" else . end)] | @tsv' | head -1)
+  [[ -n $hid ]] || { print -u2 "rex-threads: no thread $aid"; return 1 }
+  label=$(map | awk -F'\t' -v id=$hid '$1 == id { print $2; exit }')
+  if [[ -z $label ]]; then
+    print -r -- "unknown-host$tab$hid$tab-$tab-$tab-$tab$cwd$tab$harness"
+    return 0
+  fi
+  local rows rc
+  rows=$(probe $label); rc=$?
+  row=$(print -r -- $rows | awk -F'\t' -v h=$harness -v s=$session '$2 == h && $3 == s { print; exit }')
+  if (( rc == 2 )); then
+    # No answer. The kept live-table row, if any, says it ran there lately:
+    # elsewhere (live can't be confirmed). Without one: unreachable.
+    if [[ -r $live_file ]] && awk -F'\t' -v l=$label -v h=$harness -v s=$session \
+         '$1 == l && $2 == h && $3 == s { f = 1; exit } END { exit !f }' $live_file; then
+      print -r -- "elsewhere$tab$label$tab-$tab-$tab-$tab$cwd$tab$harness"
+    else
+      print -r -- "unreachable$tab$label$tab-$tab-$tab-$tab$cwd$tab$harness"
+    fi
+  elif [[ -n $row ]]; then
+    local -a f=("${(@ps:\t:)row}")
+    local wid=-
+    if [[ ${f[4]} == live ]]; then
+      # The live table has no window; ask the pane's own host for it.
+      local -a srv=()
+      [[ $label == local ]] || srv=(-S $label)
+      wid=$(with_timeout $TIMEOUT rex $srv --autostart=false --timeout 3s block inspect ${f[7]} -s ${f[5]} --json \
+              </dev/null 2>/dev/null | jq -r '.block.window_id // empty' 2>/dev/null)
+      [[ -n $wid ]] || wid=-
+    fi
+    print -r -- "${f[4]}$tab$label$tab${f[5]}$tab$wid$tab${f[7]}$tab$cwd$tab$harness"
+  else
+    print -r -- "idle$tab$label$tab-$tab-$tab-$tab$cwd$tab$harness"
+  fi
+}
+
+# rx LABEL ARGS... — `rex ARGS` against host LABEL's server, bounded in time
+# (remote: no autostart, 3 s per request). Dry run: print the command.
+rx() {
+  local label=$1; shift
+  if [[ $label == local ]]; then set -- rex "$@"
+  else set -- rex -S $label --autostart=false --timeout 3s "$@"
+  fi
+  if [[ -n $REX_THREADS_DRYRUN ]]; then print -r -- "${(q-)@}"; return 0; fi
+  with_timeout $TIMEOUT "$@" </dev/null 2>/dev/null
+}
+
+# fail MSG — print MSG, wait for a key if there is a terminal, exit 1.
+fail() {
+  print -u2 -r -- "rex-threads: $1"
+  [[ -t 0 ]] && { print -nu2 "press a key "; read -k1 -s; print -u2 }
+  exit 1
+}
+
+# open ATUIN_ID — see the header.
+open() {
+  local aid=$1 hid label title st host sid wid bid cwd harness ans
+  local -a f
+  IFS=$tab read -r hid title < <(threads | jq -r --arg id $aid '
+    select(.atuin_id == $id)
+    | [.host, (if (.title // "") != "" then .title else (.preview // "") | split("\n")[0] // "" end
+               | gsub("[\t\r\n]+"; " ") | if . == "" then "-" else . end)] | @tsv' | head -1)
+  [[ -n $hid ]] || fail "no thread $aid"
+  label=$(map | awk -F'\t' -v id=$hid '$1 == id { print $2; exit }')
+  # List the host's sessions while --lookup probes it, so a host that is down
+  # costs one timeout, not two.
+  # (A trap, not `always`: fail's exit would skip an always block. lsout and
+  # lspid are global: a function's EXIT trap runs after its locals are gone.)
+  lspid=
+  lsout=$(mktemp "${TMPDIR:-/tmp}/rex-threads-ls.XXXXXX") || return 1
+  trap '[[ -n $lspid ]] && kill $lspid 2>/dev/null; rm -f $lsout' EXIT
+  if [[ -n $label && -z $REX_THREADS_DRYRUN ]]; then
+    rx $label ls --json >$lsout & lspid=$!
+  fi
+  f=("${(@ps:\t:)$(lookup $aid)}")
+  (( $#f == 7 )) || fail "can't look up thread $aid"
+  st=$f[1] host=$f[2] sid=$f[3] wid=$f[4] bid=$f[5] cwd=$f[6] harness=$f[7]
+  case $st in
+    unknown-host) fail "unknown machine ${host[1,8]}: add it to ~/.config/rex-local/threads_hosts.tsv" ;;
+    live)
+      if [[ $wid != - ]]; then
+        print -r -- "$host$tab$sid$tab$wid$tab$bid"
+        return 0
+      fi
+      st=elsewhere ;;   # its pane's window is gone: not reachable in Rex
+  esac
+  if [[ $st == (elsewhere|unreachable) ]]; then
+    local q="$title is running on $host outside Rex. Start a second copy? [y/N] "
+    [[ $st == unreachable ]] && q="$title: couldn't check $host for a running copy. Start it anyway? [y/N] "
+    if [[ -t 0 ]]; then read -q "ans?$q"
+    else print -nu2 -r -- $q; read -q -u0 ans
+    fi
+    print -u2
+    [[ $ans == y ]] || exit 1
+  fi
+  # idle: resume it in the host's atuin-agent session: a new window, or the
+  # session's first one when the session has to be created. The script puts
+  # ~/.local/bin first: atuin may live there without being on the host's PATH.
+  [[ $cwd == - ]] && cwd=
+  local target=atuin-agent out ls
+  local -a cmd=(zsh -c 'path=(~/.local/bin $path); cd -- "$1" 2>/dev/null || cd; exec atuin threads resume -- "$2"' _ "$cwd" $aid)
+  if [[ -n $REX_THREADS_DRYRUN ]]; then
+    rx $host ls --json
+    [[ -n $REX_THREADS_LS_JSON ]] && ls=$(<$REX_THREADS_LS_JSON)
+  else
+    wait $lspid; lspid=
+    [[ -s $lsout ]] || fail "can't reach $host's Rex server"
+    ls=$(<$lsout)
+  fi
+  if [[ -n $ls ]]; then
+    target=$(jq -r 'first(.sessions[] | select(.label == "atuin-agent") | .session_id) // empty' <<<$ls)
+  fi
+  if [[ -z $target ]]; then
+    out=$(rx $host new atuin-agent --interactive --json -- "${cmd[@]}") \
+      || fail "can't create session atuin-agent on $host"
+    [[ -n $REX_THREADS_DRYRUN ]] && { print -r -- $out; return 0 }
+    target=$(jq -r '.session_id // empty' <<<$out)
+    wid=$(jq -r '.initial_windows[0].window_id // empty' <<<$out)
+    bid=$(jq -r '.initial_windows[0].block_ids[0] // empty' <<<$out)
+    [[ -n $target && -n $wid ]] || fail "rex new on $host returned no session or window"
+  else
+    out=$(rx $host run -s $target --interactive --json -- "${cmd[@]}") \
+      || fail "can't start a window in $host's atuin-agent session"
+    [[ -n $REX_THREADS_DRYRUN ]] && { print -r -- $out; return 0 }
+    wid=$(jq -r '.window_id // empty' <<<$out) bid=$(jq -r '.block_ids[0] // empty' <<<$out)
+    [[ -n $wid ]] || fail "rex run on $host returned no window"
+  fi
+  print -r -- "$host$tab$target$tab$wid$tab$bid"
+}
+
+case $1 in
+  --list)
+    list || exit
+    [[ -n $REX_THREADS_NOPROBE ]] || { $self --probe >/dev/null 2>&1 </dev/null &! }
+    ;;
+  --probe)  probe $2 ;;
+  --lookup) [[ -n $2 ]] || { print -u2 "usage: rex-threads --lookup ATUIN_ID"; exit 2 }; lookup $2 ;;
+  --open)   [[ -n $2 ]] || { print -u2 "usage: rex-threads --open ATUIN_ID"; exit 2 }; open $2 ;;
+  *) print -u2 "usage: rex-threads --list | --probe [LABEL] | --lookup ATUIN_ID | --open ATUIN_ID"; exit 2 ;;
+esac

@@ -1,0 +1,56 @@
+#!/bin/zsh
+# rex-threads-procs — list the agent processes running on this host.
+#   rex-threads-procs
+#       print one line per running agent as:
+#         harness TAB pid TAB session_id TAB rex_session TAB rex_block
+#       harness is claude-code or codex. $HOME decides where it looks.
+#       rex_session / rex_block are the REX_SESSION / REX_BLOCK the process
+#       inherited from the Rex pane it was started in, "-" when it has none.
+# Self-contained on purpose: the threads picker runs it on other hosts as
+# `zsh -c <this file's text>` in a detached Rex block (rex_exec.lua), so it
+# can't rely on files installed there. Needs only zsh and jq (no lsof on
+# NixOS, so open files come from /proc there).
+emulate -L zsh
+setopt nullglob
+
+# rexenv PID — print "rex_session TAB rex_block" from PID's environment.
+# Linux: /proc/PID/environ. macOS: `ps eww` appends the environment to the
+# command line (only for our own processes, which agents are); the last
+# match wins, since the environment comes after the arguments.
+rexenv() {
+  local -a env
+  if [[ -r /proc/$1/environ ]]; then
+    env=(${(0)"$(</proc/$1/environ)"})
+  else
+    env=(${(z)"$(ps eww -p $1 -o command= 2>/dev/null)"})
+  fi
+  local s=${${(M)env:#REX_SESSION=*}[-1]#REX_SESSION=}
+  local b=${${(M)env:#REX_BLOCK=*}[-1]#REX_BLOCK=}
+  print -rn -- "${s:--}	${b:--}"
+}
+
+# Claude Code: each live session writes ~/.claude/sessions/<pid>.json; a file
+# whose pid is gone is stale (the process crashed or was killed).
+for f in ~/.claude/sessions/*.json; do
+  row=$(jq -r '[.pid, .sessionId] | @tsv' $f 2>/dev/null) || continue
+  pid=${row%%$'\t'*} sid=${row#*$'\t'}
+  [[ $pid == <-> && -n $sid ]] || continue
+  kill -0 $pid 2>/dev/null && print -r -- "claude-code	$pid	$sid	$(rexenv $pid)"
+done
+
+# Codex: the native binary shows up as `codex` (Homebrew, and the Nix wrapper
+# execs it); a wrapper script may appear as `.codex-wrapped`. It keeps its
+# rollout-*-<uuid>.jsonl open; that uuid is the session id atuin records.
+for pid in $(pgrep -x '(\.codex-wrapped|codex)' 2>/dev/null); do
+  if [[ -d /proc/$pid/fd ]]; then
+    files=(/proc/$pid/fd/*(N:A))
+  else
+    files=(${(f)"$(lsof -p $pid -Fn 2>/dev/null | sed -n 's/^n//p')"})
+  fi
+  for p in ${(M)files:#*/rollout-*.jsonl}; do
+    b=${p:t:r}
+    print -r -- "codex	$pid	${b[-36,-1]}	$(rexenv $pid)"
+    break
+  done
+done
+exit 0

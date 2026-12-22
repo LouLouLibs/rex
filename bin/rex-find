@@ -1,0 +1,190 @@
+#!/bin/zsh
+# rex-find — search the scrollback of every Rex terminal, on this Mac and on
+# every host in `rex hosts`, with television; then switch the Rex app to the
+# pane of the chosen line. Ctrl-S flips the list to the agent threads
+# (rex-threads --list) and back.
+#   rex-find [--fuzzy] [--client ID] [--back HOST SESSION]
+#       open the picker; exact substring matching unless --fuzzy. Enter on
+#       a scrollback line jumps to its pane; on a thread, see rex-threads
+#       --open.
+#       --client: the local app client (the Rex action passes ctx.client_id).
+#       --back: the picker runs in its own throwaway session because the user
+#       was in a session on HOST; Esc returns there, and the session is killed.
+#   rex-find --list
+#       print every line (see ~/.config/rex/mac/rex_find_list.lua) in the shared
+#       11-field row: pane TAB host TAB sid TAB bid TAB wid TAB lineno TAB -
+#       TAB host col TAB session col TAB tab col TAB text
+#   rex-find --preview KIND BID LINE REF
+#       the tv preview of a row: a pane's cached text with LINE highlighted,
+#       or (KIND thread) the atuin thread REF.
+#   rex-find --help-screen
+#       print the picker's help page (ctrl-g in the picker shows it in less):
+#       what each list's columns and marks mean, what Enter does, the keys.
+# Installed in ~/.config/rex/bin with rex-threads and rex-threads-procs; they
+# find each other through their own directory, not through PATH.
+# Pane snapshots: each picker makes its own cache dir ($TMPDIR/rex-find.XXXXXX,
+# exported as REX_FIND_DIR to the --list and --preview runs under tv) and
+# removes it when it exits. A --list run without REX_FIND_DIR (by hand, tests)
+# makes and removes its own. Each --list run keeps its per-host lists in its
+# own subdir, so overlapping runs (a fast ctrl-s toggle) never share them; the
+# snapshots (<block>.txt) are replaced atomically.
+emulate -L zsh
+setopt pipefail extendedglob
+# Rex overlays start with a bare PATH: this script's own dir (rex-threads),
+# then tv, bat and atuin in cargo's bin, jq in Homebrew's.
+path=(${0:A:h} ~/.local/share/cargo/bin /opt/homebrew/bin ${REX_BIN_DIR:+$REX_BIN_DIR} $path)
+cache=$REX_FIND_DIR
+
+# app_client — the Mac app's client ID on this Mac's server.
+app_client() {
+  rex client ls --json | jq -r 'first(.clients[] |
+    select(.info.kind=="app" and .info.platform=="macos" and .connection_state=="connected") |
+    .client_id) // empty'
+}
+
+# show HOST SESSION [WINDOW [BLOCK]] — switch the app to it.
+# The app takes session.select through this Mac's server for a session on
+# any host (~0.05s). Focusing the pane must go to HOST itself; for a remote
+# host that is a new connection (~0.8s), so it runs in the background after
+# the view has already switched.
+show() {
+  local host=$1 sid=$2 wid=$3 bid=$4
+  [[ -n $client ]] || { print -u2 "rex-find: no Rex app client"; return 1; }
+  rex -C "$client" do session.select session_id="$sid" ${wid:+window_id="$wid"} >/dev/null
+  [[ -n $bid ]] || return 0
+  if [[ $host == local ]]; then rex focus -s "$sid" "$bid" >/dev/null
+  else nohup zsh -c 'rex -S "$1" --autostart=false --timeout 3s focus -s "$2" "$3"' \
+         _ "$host" "$sid" "$bid" >/dev/null 2>&1 &!
+  fi
+  return 0
+}
+
+# --help-screen — the page ctrl-g shows (rex.toml's help action, in less).
+if [[ $1 == --help-screen ]]; then
+  print -r -- "rex picker: what you're looking at
+
+Ctrl-S switches between two lists. What you've typed stays when you switch.
+
+SCROLLBACK   every line in every pane, on every host
+  HOST     SESSION          TAB                      │ the line
+  Enter    jump to that pane, at that line
+
+THREADS      Claude Code / Codex threads from atuin, on every synced machine
+  HOST     AGENT  AGE       MARK                     │ thread title
+  ● live        the agent runs now in a Rex pane; Enter jumps to it
+  ◌ elsewhere   it runs outside Rex; Enter asks before starting a copy
+  (blank)       not running; Enter resumes it in a new tab on its host,
+                in the session named atuin-agent
+
+The preview shows the line in its pane, or the thread's conversation.
+To switch sessions or panes, use Rex's own Cmd-P (Go to Anything).
+
+KEYS
+  enter    jump                    ctrl-s   other list
+  ctrl-o   preview on/off          ctrl-r   reload the list
+  ctrl-l   preview side/below      ctrl-h   tv's full key list
+  ctrl-g   this help (q to close)  esc      quit
+  Shift-Cmd-V matches exact text; Cmd-Alt-Shift-V matches fuzzy."
+  exit 0
+fi
+
+if [[ $1 == --preview ]]; then
+  kind=$2 bid=$3 line=$4 ref=$5
+  case $kind in
+    pane)   [[ -n $cache ]] || exit 0
+            exec bat -n --color=always --highlight-line "$line" "$cache/$bid.txt" ;;
+    thread) exec atuin threads show --style pretty "$ref" ;;
+  esac
+  exit 0
+fi
+
+if [[ $1 == --list ]]; then
+  # One lister per host, in parallel (each `rex do` keeps one connection).
+  # Local results stream at once; remote ones follow when their host is done.
+  # cache: the picker's dir, or our own. work: this run's host lists, and
+  # the lister's temp files for the atomic snapshot writes.
+  own= work=
+  trap '[[ -n $work ]] && rm -rf -- $work; [[ -n $own ]] && rm -rf -- $own' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  if [[ -z $cache || ! -d $cache ]]; then
+    own=$(mktemp -d "${TMPDIR:-/tmp}/rex-find.XXXXXX") || exit 1
+    cache=$own
+  fi
+  work=$(mktemp -d "$cache/list.XXXXXX") || exit 1
+  lister=${REX_FIND_LISTER:-~/.config/rex/mac/rex_find_list.lua}   # override: testing
+  # The last run's environment, errors and row counts, for debugging a list
+  # that comes up empty in the picker.
+  log=${XDG_CACHE_HOME:-$HOME/.cache}/rex-find/last-list.log
+  mkdir -p ${log:h} && print -r -- "$(date) pid $$ cache=$cache
+PATH=$PATH
+HOME=$HOME REX_SESSION=$REX_SESSION REX_BLOCK=$REX_BLOCK REX_BIN_DIR=$REX_BIN_DIR
+rex=$(whence -p rex) jq=$(whence -p jq)" >$log
+  local -a hosts=(${(f)"$(rex hosts --json 2>>$log | jq -r '.hosts[].host.label' 2>>$log)"})
+  print -r -- "hosts: $hosts" >>$log
+  for h in $hosts; do
+    { REX_FIND_CACHE=$cache REX_FIND_WORK=$work REX_FIND_HOST=$h \
+        rex --timeout 3s do "$lister" >"$work/$h.list" 2>"$work/$h.err"
+      : >"$work/$h.done" } &
+  done
+  REX_FIND_CACHE=$cache REX_FIND_WORK=$work REX_FIND_HOST=local rex do "$lister" \
+    2>>$log | tee "$work/local.list"
+  # Emit each host's rows as soon as it finishes (whole files, main process only).
+  local -a pending=($hosts)
+  while (( $#pending )); do
+    local -a still=()
+    for h in $pending; do
+      if [[ -e $work/$h.done ]]; then cat "$work/$h.list"; else still+=($h); fi
+    done
+    pending=($still)
+    (( $#pending )) && sleep 0.05
+  done
+  for f in $work/*.list(N); do
+    print -rn -- "${f:t:r}: $(wc -l <$f) rows"
+    [[ -s ${f:r}.err ]] && print -rn -- " · $(<${f:r}.err)"
+    print
+  done >>$log
+  exit 0
+fi
+
+zparseopts -D -E -fuzzy=fuzzy -client:=copt -back:=bopt
+back_host=${bopt[2]} back_sid=$1
+client=${copt[2]:-${REX_CLIENT:-$(app_client)}}
+
+# This picker's snapshot cache, shared with the --list and --preview runs
+# under tv; removed on any exit.
+export REX_FIND_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rex-find.XXXXXX") || exit 1
+trap 'rm -rf -- $REX_FIND_DIR' EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+
+if [[ -n $back_host ]]; then
+  show local "$REX_SESSION"      # bring the picker's throwaway session into view
+  # Remove the cache first: killing the session kills this script.
+  cleanup() { rm -rf -- $REX_FIND_DIR; rex kill "$REX_SESSION" >/dev/null 2>&1 }
+else
+  cleanup() { : }
+fi
+
+if [[ -n $fuzzy ]]; then
+  sel=$(tv rex --input-header "FUZZY · columns: HOST  SESSION  TAB │ TEXT · enter: jump · ctrl-s: threads/scrollback · ctrl-g: help")
+else
+  sel=$(tv rex --exact --input-header "EXACT · columns: HOST  SESSION  TAB │ TEXT · enter: jump · fuzzy: cmd+alt+shift+v · ctrl-s: threads/scrollback · ctrl-g: help")
+fi
+
+if [[ -z $sel ]]; then
+  [[ -n $back_host ]] && show "$back_host" "$back_sid"
+else
+  IFS=$'\t' read -r kind host sid bid wid line ref _ <<<"$sel"
+  case $kind in
+    pane) show "$host" "$sid" "$wid" "$bid" ;;
+    # thread: its live pane, or a new window resuming it on its own host
+    # (rex-threads --open may ask first, or explain why it can't).
+    thread)
+      if loc=$(${0:A:h}/rex-threads --open "$ref"); then
+        IFS=$'\t' read -r host sid wid bid <<<"$loc"
+        show "$host" "$sid" "$wid" "$bid"
+      elif [[ -n $back_host ]]; then
+        show "$back_host" "$back_sid"
+      fi ;;
+  esac
+fi
+cleanup

@@ -1,0 +1,713 @@
+#!/usr/bin/python3 -I
+"""rex-recover - save, restart, upgrade and recover the personal Rex server.
+
+  rex-recover capture                 save everything needed to recover (read-only for the server)
+  rex-recover cutover --to VERSION    capture, stop, back up, switch version, start, verify, resume
+  rex-recover restart                 the same, keeping the current version
+  rex-recover rollback DIR            go back to the version and the exact state saved in DIR
+  rex-recover verify DIR              compare the running server's layout with DIR
+  rex-recover resume DIR [--dry-run]  start again the programs that ran in each pane
+  rex-recover show DIR                list the panes saved in DIR
+
+WHAT COMES BACK
+  By Rex itself : sessions, windows, splits, zoom, floating/minimized panes, labels, and a new
+                  shell in each pane's directory. Rex does not keep scrollback across a restart.
+  By this script: scrollback, as colored text, replayed into the new shell (not for Claude panes,
+                  which show their own history again), and the programs: Claude Code (claude --resume SESSION-ID), gh dash, yazi, zmx attach, corral, ...
+                  (anything in RELAUNCH below, in the pane and directory it ran in).
+  Never         : exported variables, shell jobs, half-typed text, Claude background tasks.
+                  Slurm jobs and zmx sessions are not part of Rex and keep running.
+
+SAFETY
+  cutover/restart/rollback end every program in every pane, so they ask first (or take --yes),
+  then continue in a detached process that survives the pane it was started from.
+  If the new version does not start, or the layout differs, cutover rolls back by itself.
+  Versions live in ~/local/rex/VERSION/bin/rex; ~/local/bin/rex is a symlink to one of them.
+  While the server is down the symlink points nowhere, so that a reconnecting client cannot
+  start a server in the middle of the backup. Each DIR has a RECOVER.txt with the same steps
+  by hand, in case this script itself is the problem.
+
+Saved in ~/.local/state/rex-recover/DATE-TIME/ (mode 0700: scrollback can hold secrets).
+"""
+import argparse, collections, fcntl, hashlib, json, os, re, shlex, shutil, signal
+import sqlite3, subprocess, sys, time
+
+HOME = os.path.expanduser('~')
+LINK = HOME + '/local/bin/rex'
+VERSIONS = HOME + '/local/rex'
+STATE = HOME + '/.local/state/rex'
+SAVES = HOME + '/.local/state/rex-recover'
+CLAUDE = HOME + '/.claude'
+SHELLS = {'zsh', 'bash', 'sh', 'fish'}
+# Programs that are safe to start again with the same arguments.
+RELAUNCH = {'claude', 'gh', 'yazi', 'zmx', 'corral', 'htop', 'btop', 'lazygit', 'slurm-monitor'}
+UUID = re.compile(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+
+
+def say(*a):
+    print(time.strftime('%H:%M:%S'), *a); sys.stdout.flush()
+
+
+def die(msg):
+    raise SystemExit('rex-recover: ' + msg)
+
+
+def run(argv, env=None, timeout=60, check=True):
+    p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=env, timeout=timeout)
+    if check and p.returncode:
+        raise RuntimeError('%s: exit %d: %s' % (' '.join(argv[:6]), p.returncode,
+                                                p.stderr.decode(errors='replace').strip()[:400]))
+    return p.stdout.decode(errors='replace')
+
+
+class Rex:
+    """The rex CLI, always aimed at one server and never starting one by accident."""
+    def __init__(self, binary, endpoint):
+        self.bin, self.endpoint = binary, endpoint
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('REX_')}
+
+    def __call__(self, *a, **kw):
+        return run([self.bin, '-S', self.endpoint, '--autostart=false'] + list(a), env=self.env, **kw)
+
+    def js(self, *a):
+        return json.loads(self(*a))
+
+    def alive(self):
+        try:
+            return self.js('api', 'call', 'server.status')
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+
+# ---------------------------------------------------------------- /proc
+def procs():
+    out = {}
+    for p in os.listdir('/proc'):
+        if not p.isdigit():
+            continue
+        try:
+            if os.stat('/proc/' + p).st_uid != os.getuid():
+                continue
+            s = open('/proc/%s/stat' % p).read()
+            r = s[s.rindex(')') + 2:].split()
+            out[int(p)] = dict(state=r[0], ppid=int(r[1]), pgrp=int(r[2]), tpgid=int(r[5]),
+                               name=s[s.index('(') + 1:s.rindex(')')])
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def raw(pid, what):
+    try:
+        with open('/proc/%d/%s' % (pid, what), 'rb') as f:
+            return [x.decode(errors='surrogateescape') for x in f.read().split(b'\0')]
+    except OSError:
+        return []
+
+
+def argv_of(pid):
+    a = raw(pid, 'cmdline')
+    return a[:-1] if a and a[-1] == '' else a
+
+
+def cwd_of(pid):
+    try:
+        return os.readlink('/proc/%d/cwd' % pid)
+    except OSError:
+        return None
+
+
+def environ_of(pid):
+    return dict(x.split('=', 1) for x in raw(pid, 'environ') if '=' in x)
+
+
+def ancestors(pid, table):
+    seen = set()
+    while pid in table and pid not in seen:
+        seen.add(pid)
+        pid = table[pid]['ppid']
+    return seen
+
+
+def is_running(pid):
+    p = procs().get(pid)
+    return bool(p) and p['state'] != 'Z'
+
+
+def pane_procs(server_pid):
+    """block id -> pid of the pane's own process."""
+    out = {}
+    for pid, p in procs().items():
+        if p['ppid'] == server_pid:
+            b = environ_of(pid).get('REX_BLOCK')
+            if b:
+                out[b] = pid
+    return out
+
+
+def base(argv):
+    return os.path.basename(argv[0]).lstrip('-') if argv else ''
+
+
+# ---------------------------------------------------------------- layout
+def layout(rex):
+    """Everything about the layout that has to be the same after a restart."""
+    def tree(t):
+        if 'split' in t:
+            s = t['split']
+            return [s['direction'], round(s['ratio'], 4), tree(s['before']), tree(s['after'])]
+        return t.get('block_id')
+    out = []
+    for s in rex.js('session', 'ls', '--json')['sessions']:
+        v = rex.js('api', 'call', '-s', s['session_id'], 'session.view')
+        out.append(dict(
+            session=v['session_id'], label=v.get('label'), active=v.get('active_window_id'),
+            windows=[dict(window=w['window_id'], label=w.get('label'),
+                          focused=w.get('focused_block_id'), zoomed=w.get('zoomed_block_id'),
+                          layers=[dict(kind=l['kind'], state=l.get('state', 'normal'),
+                                       bounds=[round(b, 4) for b in l['bounds']],
+                                       layout=tree(l['layout']),
+                                       blocks=sorted([b['block_id'], b.get('label')] for b in l['blocks']))
+                                  for l in w['layers']]) for w in v['windows']]))
+    return out
+
+
+def panes(lay):
+    for s in lay:
+        for w in s['windows']:
+            for l in w['layers']:
+                for b, label in l['blocks']:
+                    yield s, w, b, label
+
+
+def diff(old, new):
+    out = []
+
+    def walk(path, a, b):
+        if type(a) != type(b):
+            out.append('%s: %r -> %r' % (path, a, b))
+        elif isinstance(a, dict):
+            for k in sorted(set(a) | set(b)):
+                walk(path + '.' + k, a.get(k), b.get(k))
+        elif isinstance(a, list):
+            if len(a) != len(b):
+                out.append('%s: %d items -> %d items' % (path, len(a), len(b)))
+            for i, (x, y) in enumerate(zip(a, b)):
+                walk('%s[%d]' % (path, i), x, y)
+        elif a != b:
+            out.append('%s: %r -> %r' % (path, a, b))
+    walk('layout', old, new)
+    return out
+
+
+# ---------------------------------------------------------------- capture
+def find_server():
+    """The running server: from its process, not from REX_SERVER."""
+    table, found = procs(), []
+    for pid in table:
+        a = argv_of(pid)
+        if base(a) == 'rex' and a[1:3] == ['server', 'run'] and '--listen' in a:
+            ep = a[a.index('--listen') + 1]
+            sock = ep[len('unix://'):] if ep.startswith('unix://') else None
+            if sock and os.path.exists(sock):
+                r = Rex(os.path.realpath(LINK), ep)
+                st = r.alive()
+                if st and st['pid'] == pid:
+                    found.append((pid, a, ep))
+    if len(found) != 1:
+        die('expected one running personal Rex server on %s, found %d' % (os.uname().nodename, len(found)))
+    return found[0]
+
+
+def claude_info(pid, cwd):
+    """Session id of a running Claude Code, from the file it keeps for its pid."""
+    try:
+        d = json.load(open('%s/sessions/%d.json' % (CLAUDE, pid)))
+        sid = d.get('sessionId', '')
+        if UUID.match(sid):
+            t = [os.path.join(CLAUDE, 'projects', p, sid + '.jsonl')
+                 for p in os.listdir(CLAUDE + '/projects')]
+            return dict(session=sid, cwd=d.get('cwd') or cwd, status=d.get('status'),
+                        name=d.get('name'), saved=any(map(os.path.exists, t)))
+    except (OSError, ValueError):
+        pass
+    return dict(session=None, cwd=cwd, status=None, name=None, saved=False)
+
+
+def claude_argv(argv, info):
+    """Keep the flags, replace whatever picked the session or gave a prompt."""
+    keep, rest, i = ['claude'], argv[1:], 0
+    takes = {'--model', '--permission-mode', '--add-dir', '--settings', '--mcp-config', '--agent', '--effort'}
+    while i < len(rest):
+        a = rest[i]
+        if a in takes and i + 1 < len(rest):
+            keep += rest[i:i + 2]; i += 1
+        elif a.split('=')[0] in takes or a == '--dangerously-skip-permissions':
+            keep.append(a)
+        i += 1
+    return keep + (['--resume', info['session']] if info['saved'] else [])
+
+
+def pane_record(block, session, window, label, pid, table):
+    argv, cwd = argv_of(pid), cwd_of(pid)
+    r = dict(block=block, session=session['session'], session_label=session['label'],
+             window_label=window['label'], label=label, shell_pid=pid, shell_cwd=cwd,
+             program=None, program_cwd=None, relaunch=None, claude=None, note=None)
+    fg = table[pid]['tpgid'] if pid in table else -1
+    if fg == pid or fg not in table:
+        return r
+    fargv = argv_of(fg)
+    if not fargv or (base(fargv) in SHELLS and len(fargv) == 1):
+        return r
+    r['program'], r['program_cwd'] = fargv, cwd_of(fg)
+    name = base(fargv)
+    if name == 'claude':
+        r['claude'] = claude_info(fg, r['program_cwd'])
+        r['relaunch'], r['program_cwd'] = claude_argv(fargv, r['claude']), r['claude']['cwd']
+        kids = [q for q, p in table.items() if p['ppid'] == fg and p['state'] != 'Z']
+        if not r['claude']['saved']:
+            r['note'] = 'no saved conversation found; starts a new Claude'
+        elif kids:
+            r['note'] = '%d child process(es), such as background tasks, will end' % len(kids)
+    elif name in RELAUNCH:
+        r['relaunch'] = [name] + fargv[1:]
+    else:
+        r['note'] = 'not in RELAUNCH; start it by hand'
+    return r
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for c in iter(lambda: f.read(1 << 20), b''):
+            h.update(c)
+    return h.hexdigest()
+
+
+def write(path, text):
+    with open(path, 'w', errors='surrogateescape') as f:
+        f.write(text)
+
+
+def check_db(state):
+    """Integrity-check copies of every snapshot below a copied state directory."""
+    n = 0
+    for d, _, files in os.walk(state):
+        if 'snapshot.db' in files:
+            c = sqlite3.connect(os.path.join(d, 'snapshot.db'))
+            ok = c.execute('pragma integrity_check').fetchone()[0]
+            c.close()
+            if ok != 'ok':
+                raise RuntimeError('%s: %s' % (d, ok))
+            n += 1
+    return n
+
+
+def replayable(vt):
+    """Saved terminal output reduced to text and colors, so that replaying it is harmless."""
+    vt = re.sub(r'\x1b[\]PX^_].*?(\x07|\x1b\\\\)', '', vt, flags=re.S)          # OSC, DCS, ...
+    vt = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]',
+                lambda x: x.group() if re.match(r'^\x1b\[[0-9;:]*m$', x.group()) else '', vt)
+    vt = re.sub(r'\x1b(?!\[[0-9;:]*m)[ -/]*[0-~]?', '', vt)
+    vt = re.sub(r'[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]', '', vt)
+    return vt.rstrip() + '\x1b[0m\n' if vt.strip() else ''
+
+
+def capture(scrollback=True):
+    pid, argv, ep = find_server()
+    binary = os.path.realpath('/proc/%d/exe' % pid)
+    if not os.path.exists(binary):
+        die('the running binary is gone: ' + binary)
+    os.umask(0o077)
+    d = '%s/%s' % (SAVES, time.strftime('%Y%m%d-%H%M%S'))
+    os.makedirs(d)
+    rex = Rex(binary, ep)
+    status, lay, table = rex.alive(), layout(rex), procs()
+    own = pane_procs(pid)
+    recs = []
+    for s, w, b, label in panes(lay):
+        if b not in own:
+            recs.append(dict(block=b, session=s['session'], session_label=s['label'],
+                             window_label=w['label'], label=label, shell_pid=None, shell_cwd=None,
+                             program=None, program_cwd=None, relaunch=None, claude=None,
+                             note='no process found'))
+        else:
+            recs.append(pane_record(b, s, w, label, own[b], table))
+    env = {k: v for k, v in environ_of(pid).items() if not k.startswith('REX_')}
+    i = argv.index('--listen')
+    m = dict(host=os.uname().nodename, taken=time.strftime('%Y-%m-%dT%H:%M:%S%z'), pid=pid,
+             argv=argv, endpoint=ep, start_args=argv[3:i] + argv[i + 2:], env=env,
+             binary=binary, sha256=sha(binary), link=os.readlink(LINK), status=status,
+             listeners=sorted(l['endpoint'] for l in status['listeners']), layout=lay, panes=recs)
+    write(d + '/manifest.json', json.dumps(m, indent=1, sort_keys=True))
+    shutil.copy2(binary, d + '/rex')
+    if scrollback:
+        os.mkdir(d + '/scrollback')
+        for r in recs:
+            for fmt, ext in (('vt', 'ansi'), ('text', 'txt')):
+                try:
+                    t = rex('capture', '-s', r['session'], '-b', r['block'], '--format', fmt)
+                    write('%s/scrollback/%s.%s' % (d, r['block'].split(':')[1], ext),
+                          replayable(t) if fmt == 'vt' else t)
+                except (RuntimeError, subprocess.TimeoutExpired) as e:
+                    say('warning: scrollback of', r['block'], 'not saved:', e)
+    # A copy taken while the server writes is only a second safety net. The copy that rollback
+    # uses is state-cold, taken after the server has stopped.
+    subprocess.run(['cp', '-a', STATE, d + '/state-live'], stderr=subprocess.DEVNULL)
+    write(d + '/RECOVER.txt', by_hand(d, m))
+    say('captured %d sessions, %d panes in %s' % (len(lay), len(recs), d))
+    return d, m
+
+
+def load(d):
+    d = os.path.abspath(d)
+    try:
+        return d, json.load(open(d + '/manifest.json'))
+    except OSError as e:
+        die(str(e))
+
+
+def pane_line(r):
+    q = shlex.quote
+    if not r['relaunch']:
+        return None
+    go = '' if r['program_cwd'] in (None, r['shell_cwd']) else 'cd %s && ' % q(r['program_cwd'])
+    return go + ' '.join(map(q, r['relaunch']))
+
+
+def show(m):
+    for r in m['panes']:
+        c = r['claude'] or {}
+        print('%-15s %-16s %s  %s\n    %s%s%s' % (
+            (r['session_label'] or '')[:15], (r['window_label'] or '')[:16], r['block'][-6:], r['shell_cwd'],
+            pane_line(r) or (' '.join(r['program']) if r['program'] else '(shell)'),
+            '   # ' + c['name'] if c.get('name') else '', '   ! ' + r['note'] if r['note'] else ''))
+
+
+def by_hand(d, m):
+    q = shlex.quote
+    start = ' '.join(['env -i'] + ['%s=%s' % (k, q(v)) for k, v in sorted(m['env'].items())] +
+                     [q(m['binary']), '-S', q(m['endpoint']), 'server start'] + list(map(q, m['start_args'])))
+    lines = ['Recover Rex by hand (host %s, saved %s)' % (m['host'], m['taken']), '',
+             'Run this in a plain ssh shell on %s, not in a Rex pane.' % m['host'], '',
+             '# 1. stop whatever Rex server runs now (this ends every pane)',
+             '%s -S %s --autostart=false server stop' % (q(d + '/rex'), q(m['endpoint'])), '',
+             '# 2. the old version again (a copy of the binary is %s/rex)' % d,
+             'mkdir -p %s && cp -n %s %s' % (q(os.path.dirname(m['binary'])), q(d + '/rex'), q(m['binary'])),
+             'ln -sfn %s %s' % (q(m['binary']), q(LINK)), '',
+             '# 3. the old state. Skip this if state-cold does not exist: then nothing was changed.',
+             '[ -d %s/state-cold ] && mv %s %s.replaced.$(date +%%s) && cp -a %s/state-cold %s' %
+             (q(d), q(STATE), q(STATE), q(d), q(STATE)), '',
+             '# 4. start it as it was started before', start, '',
+             '# 5. start the programs again',
+             '%s resume %s' % (q(os.path.abspath(__file__)), q(d)),
+             '#    or type these yourself:']
+    for r in m['panes']:
+        if pane_line(r):
+            lines.append('#    %s / %s / %s:  cd %s; %s' % (r['session_label'], r['window_label'],
+                         r['block'][-6:], q(r['shell_cwd'] or HOME), pane_line(r)))
+    return '\n'.join(lines) + '\n'
+
+
+# ---------------------------------------------------------------- stop, start
+def set_link(target):
+    tmp = LINK + '.rex-recover'
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(target, tmp)
+    os.rename(tmp, LINK)
+
+
+def stop(rex, pid):
+    say('stopping server', pid)
+    rex('server', 'stop', timeout=120)
+    for _ in range(240):
+        if not is_running(pid):
+            return
+        time.sleep(0.5)
+    raise RuntimeError('server %d has not exited after 2 minutes' % pid)
+
+
+def start(m, binary):
+    say('starting', binary)
+    run([binary, '-S', m['endpoint'], 'server', 'start'] + m['start_args'],
+        env=dict(m['env']), timeout=120)
+    rex = Rex(binary, m['endpoint'])
+    for _ in range(60):
+        st = rex.alive()
+        if st:
+            have = set(l['endpoint'] for l in st['listeners'])
+            missing = set(m['listeners']) - have
+            if missing:
+                raise RuntimeError('missing listeners: ' + ', '.join(sorted(missing)))
+            say('server is up, pid', st['pid'])
+            return rex
+        time.sleep(0.5)
+    raise RuntimeError('server does not answer at ' + m['endpoint'])
+
+
+def verify(rex, m, wait=60):
+    """Layout must match and every pane needs a process. Returns the differences."""
+    end = time.time() + wait
+    while True:
+        try:
+            bad = diff(m['layout'], layout(rex))
+            own = pane_procs(rex.alive()['pid'])
+            bad += ['%s has no process' % r['block'] for r in m['panes']
+                    if r['shell_pid'] and r['block'] not in own]
+        except (RuntimeError, TypeError, KeyError) as e:
+            bad = [str(e)]
+        if not bad or time.time() > end:
+            return bad
+        time.sleep(1)
+
+
+def resume(rex, m, d, dry=False, only=None):
+    """Replay scrollback and type each saved command into its pane, once its shell is ready."""
+    def history(r):
+        f = '%s/scrollback/%s.ansi' % (d, r['block'].split(':')[1])
+        return f if not r['claude'] and os.path.exists(f) and os.path.getsize(f) else None
+
+    todo = collections.OrderedDict((r['block'], r) for r in m['panes']
+                                   if (r['relaunch'] or history(r)) and (not only or r['block'].endswith(only)))
+    failed, end = [], time.time() + 90
+    # Two Claudes in one conversation would both write to it.
+    live = {(claude_info(p, None))['session'] for p in procs() if base(argv_of(p)) == 'claude'}
+    for b, r in list(todo.items()):
+        if r['claude'] and r['claude']['session'] and r['claude']['session'] in live:
+            say('skip', b[-6:], '- that Claude conversation is already open'); del todo[b]
+    if dry:
+        for r in todo.values():
+            print('%s  %s%s' % (r['block'][-6:], '[scrollback] ' if history(r) else '', pane_line(r) or ''))
+        return []
+    sent = []
+    while todo and time.time() < end:
+        own, table = pane_procs(rex.alive()['pid']), procs()
+        for b, r in list(todo.items()):
+            pid = own.get(b)
+            if pid not in table:
+                continue
+            if table[pid]['tpgid'] != pid:
+                # Startup files run commands too, so only a listed program counts as "running".
+                if r['relaunch'] and base(argv_of(table[pid]['tpgid'])) == base(r['relaunch']):
+                    say('skip', b[-6:], '- already running', r['relaunch'][0]); del todo[b]
+                continue
+            if base(argv_of(pid)) != 'zsh':
+                continue                       # still bash, about to exec zsh
+            modes = rex.js('block', 'call', '-s', r['session'], '-b', b, 'modes')['modes']
+            if not any(x['number'] == 2004 and x['set'] for x in modes):
+                continue                       # zsh sets bracketed paste when its prompt is ready
+            # The restored directory can differ from the one saved, so always say where.
+            home, cwd = r['shell_cwd'], r['program_cwd'] or r['shell_cwd']
+            steps = []
+            if history(r):
+                steps.append('clear; cat %s' % shlex.quote(history(r)))
+            line = ' '.join(map(shlex.quote, r['relaunch'] or []))
+            if cwd and cwd_of(pid) != cwd:
+                line = 'cd %s%s' % (shlex.quote(cwd), ' && ' + line if line else '')
+            if r['relaunch'] and home and home != cwd:
+                line += '; cd ' + shlex.quote(home)     # where the shell was, once the program ends
+            if line:
+                steps.append(line)
+            line = ' ' + '; '.join(steps)      # leading space: kept out of history if zsh is set so
+            rex('send', '-s', r['session'], '-b', b, line)
+            rex('send-key', '-s', r['session'], '-b', b, 'enter')
+            say('sent', b[-6:], line.strip())
+            sent.append(r); del todo[b]
+        time.sleep(0.5)
+    time.sleep(5)
+    own, table = pane_procs(rex.alive()['pid']), procs()
+    for r in sent:
+        pid = own.get(r['block'])
+        fg = table.get(pid, {}).get('tpgid')
+        if r['relaunch'] and fg in (None, pid):
+            failed.append('%s: %s is not running' % (r['block'][-6:], pane_line(r)))
+    return failed + ['%s: shell never became ready, run: %s' % (b[-6:], pane_line(r) or '(shell only)') for b, r in todo.items()]
+
+
+# ---------------------------------------------------------------- the big steps
+def restore_state(d):
+    cold = d + '/state-cold'
+    if not os.path.isdir(cold):
+        say('no state-cold in', d, '- keeping the current state'); return
+    new = STATE + '.restoring'
+    if os.path.exists(new):
+        shutil.rmtree(new)
+    run(['cp', '-a', cold, new], timeout=600)
+    aside = '%s/state-replaced-%s' % (d, time.strftime('%H%M%S'))
+    # STATE can be a mount point, so replace what is in it rather than the directory.
+    os.makedirs(aside)
+    for f in os.listdir(STATE):
+        shutil.move(os.path.join(STATE, f), aside)
+    for f in os.listdir(new):
+        shutil.move(os.path.join(new, f), STATE)
+    os.rmdir(new)
+    say('restored saved state; the replaced one is in', aside)
+
+
+def finish(rex, m, d):
+    bad = resume(rex, m, d)
+    for b in bad:
+        say('PROBLEM', b)
+    say('version', run([rex.bin, 'version']).splitlines()[0], '- done' if not bad else '- done, with problems above')
+    say('to go back: %s rollback %s' % (os.path.abspath(__file__), d))
+    return not bad
+
+
+def do_cutover(d, m, target):
+    old = Rex(m['binary'], m['endpoint'])
+    target_link, stopped = target, False
+    if target == m['binary']:
+        target_link = m['link']
+    try:
+        set_link(VERSIONS + '/restart-in-progress')
+        stop(old, m['pid']); stopped = True
+        run(['cp', '-a', STATE, d + '/state-cold.tmp'], timeout=600)
+        # Check a second copy: opening a database can change its files.
+        run(['cp', '-a', d + '/state-cold.tmp', d + '/check'], timeout=600)
+        n = check_db(d + '/check'); shutil.rmtree(d + '/check')
+        os.rename(d + '/state-cold.tmp', d + '/state-cold')
+        say('state saved in %s/state-cold (%d databases ok)' % (d, n))
+        rex = start(m, target)
+        bad = verify(rex, m)
+        if bad:
+            raise RuntimeError('layout differs:\n  ' + '\n  '.join(bad[:20]))
+        set_link(target_link)
+        say('layout is identical: %d sessions, %d panes' % (len(m['layout']), len(m['panes'])))
+    except BaseException as e:
+        say('FAILED:', e)
+        if not stopped and is_running(m['pid']):
+            set_link(m['link']); say('the old server still runs; nothing changed'); return False
+        do_rollback(d, m, target)
+        return False
+    return finish(rex, m, d)
+
+
+def do_rollback(d, m, current=None):
+    say('rolling back to', m['binary'])
+    binary = m['binary']
+    if not os.path.exists(binary) or sha(binary) != m['sha256']:
+        binary = d + '/rex'
+        say('the original binary is missing or changed; using the copy', binary)
+    try:
+        set_link(VERSIONS + '/restart-in-progress')
+        for b in [current, binary]:
+            r = Rex(b, m['endpoint']) if b else None
+            st = r and r.alive()
+            if st:
+                stop(r, st['pid']); break
+        restore_state(d)
+        rex = start(m, binary)
+    finally:
+        set_link(m['link'] if binary == m['binary'] else binary)
+    bad = verify(rex, m)
+    for b in bad:
+        say('PROBLEM', b)
+    say('rolled back' + ('' if bad else '; layout is identical'))
+    return finish(rex, m, d) and not bad
+
+
+def detach(d, fn):
+    """Run fn in a new session with its own log: the pane we are in is about to die."""
+    log = '%s/run-%s.log' % (d, time.strftime('%H%M%S'))
+    print('continuing in the background; log: ' + log); sys.stdout.flush()
+    if os.fork():
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    os.chdir('/')
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    null = os.open('/dev/null', os.O_RDONLY)
+    os.dup2(null, 0); os.dup2(fd, 1); os.dup2(fd, 2)
+    code = 1
+    try:
+        time.sleep(2)
+        code = 0 if fn() else 1
+    except BaseException as e:
+        say('ERROR', repr(e)); say('recover by hand: %s/RECOVER.txt' % d)
+    say('exit', code)
+    os._exit(code)
+
+
+def confirm(yes, text):
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        die('needs --yes when not run in a terminal')
+    if input(text + ' Type yes: ').strip() != 'yes':
+        die('cancelled')
+
+
+def busy(m):
+    mine = ancestors(os.getpid(), procs())
+    out = []
+    for r in m['panes']:
+        pid = r['shell_pid']
+        if r['claude'] and r['claude']['status'] == 'busy' and pid not in mine:
+            out.append('%s / %s: %s' % (r['session_label'], r['window_label'], r['claude']['name']))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd'); sub.required = True
+    sub.add_parser('capture')
+    for c in ('cutover', 'restart', 'rollback'):
+        s = sub.add_parser(c)
+        if c == 'cutover':
+            s.add_argument('--to', required=True, metavar='VERSION')
+        if c == 'rollback':
+            s.add_argument('dir')
+        s.add_argument('--yes', action='store_true', help='do not ask')
+        s.add_argument('--force', action='store_true', help='even if a Claude session is busy')
+    for c in ('verify', 'resume', 'show'):
+        s = sub.add_parser(c); s.add_argument('dir')
+        if c == 'resume':
+            s.add_argument('--dry-run', action='store_true')
+            s.add_argument('--only', metavar='ID', help='only the pane whose ID ends in ID')
+    a = p.parse_args()
+
+    if a.cmd == 'show':
+        return show(load(a.dir)[1])
+    os.makedirs(SAVES, 0o700, exist_ok=True)
+    if a.cmd in ('verify', 'resume'):
+        d, m = load(a.dir)
+        rex = Rex(os.path.realpath(LINK), m['endpoint'])
+        if not rex.alive():
+            die('no server answers at ' + m['endpoint'])
+        bad = verify(rex, m, wait=0) if a.cmd == 'verify' else resume(rex, m, d, a.dry_run, a.only)
+        print('\n'.join(bad) or 'ok')
+        return sys.exit(1 if bad else 0)
+
+    lock = open(SAVES + '/lock', 'w')
+    os.set_inheritable(lock.fileno(), False)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die('another rex-recover is running')
+    if a.cmd == 'rollback':
+        d, m = load(a.dir)
+        if m['host'] != os.uname().nodename:
+            die('saved on %s, this is %s' % (m['host'], os.uname().nodename))
+        confirm(a.yes, 'This ends every program in every Rex pane and returns to the state of %s.' % m['taken'])
+        current = os.path.realpath(LINK)
+        return detach(d, lambda: do_rollback(d, m, current if os.path.exists(current) else None))
+    d, m = capture()
+    show(m)
+    if a.cmd == 'capture':
+        return
+    target = '%s/%s/bin/rex' % (VERSIONS, a.to) if a.cmd == 'cutover' else m['binary']
+    if not os.access(target, os.X_OK):
+        die('not installed: ' + target)
+    print('\n%s -> %s' % (m['binary'], run([target, 'version']).splitlines()[0]))
+    b = busy(m)
+    if b and not a.force:
+        die('Claude is busy in:\n  %s\nWait, or use --force.' % '\n  '.join(b))
+    confirm(a.yes, 'This ends every program in all %d panes and restarts them.' % len(m['panes']))
+    detach(d, lambda: do_cutover(d, m, target))
+
+
+main()
