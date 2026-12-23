@@ -291,7 +291,7 @@ local function draw_overview(self, body)
 end
 
 local HELP = {
-  "Open", { "enter", "the log, pane, approval, pull request, file or project" }, { "o", "a PR or file on your own computer" }, { "S", "a shell in the project folder" },
+  "Open", { "enter", "the log, pane, approval, file or project; a PR in tuicr" }, { "d", "a PR's description and comments" }, { "o", "a PR or file on your own computer" }, { "S", "a shell in the project folder" },
   { "g", "go to the project's session" },
   "News", { "c", "clear: news starts from now" }, { "u", "undo the last clear" },
   "View", { "a", "all rows, or the first few" }, { "v", "in the overview: show the project here" }, { "r", "refresh now" }, { "Esc", "back to the overview" },
@@ -355,8 +355,9 @@ local function draw(self, f)
     end
   end
   if self.top + h < n and not self.msg then foot:print(2, 1, S.dim(("%d more lines below"):format(n - self.top - h))) end
-  local enter = l and (l.held and "review job" or l.log and "log" or l.job and "log" or l.pr and "read PR" or l.pane and "go to pane" or l.file and "view" or l.dir and "shell there" or l.more and "show all") or "open"
+  local enter = l and (l.held and "review job" or l.log and "log" or l.job and "log" or l.pr and "review PR" or l.pane and "go to pane" or l.file and "view" or l.dir and "shell there" or l.more and "show all") or "open"
   local keys = { { "enter", enter } }
+  if l and l.pr then keys[#keys + 1] = { "d", "description" } end
   if l and (l.pr or l.file) then keys[#keys + 1] = { "o", l.pr and "browser" or "open on your computer" } end
   keys[#keys + 1] = { "c", "clear news" }
   if self.view then keys[#keys + 1] = { "Esc", "overview" } end
@@ -392,6 +393,17 @@ end
 local function show(self, p) self.view, self.top, self.sel_key, self.cur = p, 0, nil, 1 end
 
 local PAGER = [[GH_FORCE_TTY=100% "$1" pr view "$2" --repo "$3" --comments 2>&1 | less -R]]
+local function read_pr(self, pr)
+  float(self, "PR " .. pr.number, run_in{ "sh", "-c", PAGER, "sh", C.which("gh"), tostring(pr.number), pr.repo })
+end
+-- tuicr fetches the pull request itself, so no checkout is needed or switched. An error stays on screen.
+local REVIEW = [["$1" pr "$2" || { echo; echo "press enter to close"; read -r _; }]]
+local function review_pr(self, pr)
+  local tuicr = C.which("tuicr")
+  if tuicr == "tuicr" then return read_pr(self, pr) end
+  float(self, "tuicr #" .. pr.number, run_in{ "sh", "-c", REVIEW, "sh", tuicr, pr.repo .. "#" .. pr.number })
+end
+
 local function open_row(self, l)
   if not l then return end
   if l.project then
@@ -403,7 +415,7 @@ local function open_row(self, l)
     C.run(self, "log " .. l.job, { "scontrol", "show", "job", l.job }, function(out, err)
       if out then open_log(self, l.job, out:match("StdOut=([^\n]+)")) else self.msg = err end
     end)
-  elseif l.pr then float(self, "PR " .. l.pr.number, run_in{ "sh", "-c", PAGER, "sh", C.which("gh"), tostring(l.pr.number), l.pr.repo })
+  elseif l.pr then review_pr(self, l.pr)
   elseif l.pane then C.jump(self, l.pane)
   elseif l.file then float(self, l.file:match("[^/]*$"), { flavor = "com.superlogical.viewer.file", options = { path = l.file } })
   elseif l.dir then float(self, l.dir:match("[^/]*$"), run_in(nil, l.dir))
@@ -460,6 +472,7 @@ rex.block_type{
       if self.view then self.sel_key = "project " .. self.view.name; self.view, self.top = nil, 0 end
     elseif k == "a" then self.all = not self.all
     elseif k == "r" then self.msg = "refreshing..."; load_all(self, true)
+    elseif k == "d" and l and l.pr then read_pr(self, l.pr)
     elseif k == "o" and l and (l.pr or l.file) then
       float(self, "open", run_in{ "sh", "-c", [["$1" open "$2" || { echo; echo "press enter to close"; read -r _; }]], "sh", C.which("rex"), l.pr and l.pr.url or l.file })
     elseif k == "c" and p then mark(self, p, "seen")
