@@ -98,6 +98,71 @@ function M.hand_over(sid, made)
   if made and made.block_ids then rex.call("session.disown_block", { session_id = sid, block_ids = made.block_ids }) end
 end
 
+-- Show a pane { session_id, window_id, id }, or a whole session { session_id }: focus it, then ask the Rex app to
+-- switch to its session and window.
+function M.jump(self, r)
+  local ok, err = rex.call("session.attach", { session_id = r.session_id })
+  if ok and r.id then ok, err = rex.call("session.focus_block", { session_id = r.session_id, block_id = r.id }) end
+  if not ok then self.msg = "could not go there: " .. tostring(err); return end
+  local list = rex.call("client.list", {})
+  local app
+  for _, c in ipairs(list and list.clients or {}) do
+    if c.info and c.info.kind == "app" then app = app or c.client_id end
+  end
+  -- with several apps connected, the one this block is shown in
+  local me = rex.block(self.id)
+  if me then
+    local bs = rex.call("session.list_blocks", { session_id = me.session_id })
+    for _, b in ipairs(bs and bs.blocks or {}) do
+      if b.block_id == self.id then
+        for _, c in ipairs(list and list.clients or {}) do
+          if c.client_id == b.owner and c.info and c.info.kind == "app" then app = b.owner end
+        end
+      end
+    end
+  end
+  if not app then self.msg = "no Rex app is connected to show it"; return end
+  ok, err = rex.call("client.perform", { client_id = app, action = "session.select", timeout_ms = 3000,
+    args = { session_id = r.session_id, window_id = r.window_id } })
+  if not ok then self.msg = "the Rex app did not switch: " .. tostring(err) end
+end
+
+-- What the programs in every pane report about themselves, as a list of agents. done(agents) or done(nil, err).
+local function epoch(iso)
+  local y, mo, d, h, mi, s = (iso or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+  if not y then return os.time() end
+  return os.time{ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) }
+end
+function M.agents(self, done)
+  M.run(self, "agents", { "env", "REX_AUTOSTART=0", "rex", "do", M.HOME .. "/.config/rex/cluster/agents-status.lua" }, function(out, err)
+    if not out then return done(nil, err) end
+    local agents = {}
+    for line in out:gmatch("[^\n]+") do
+      local ok, p = pcall(rex.json.decode, line)
+      if ok and type(p) == "table" then
+        -- The record without an id is the program itself; the others are its background tasks. One of those can
+        -- be the part that waits for you.
+        local root, block, tasks = nil, nil, 0
+        for _, r in ipairs(p.records) do
+          if r.state == "blocked" and (not block or not r.id) then block = r end
+          if not r.id then root = r elseif r.state == "working" then tasks = tasks + 1 end
+        end
+        local r = block or root or p.records[1]
+        agents[#agents + 1] = { id = p.block_id, session_id = p.session_id, window_id = p.window_id, where = p.session,
+          name = p.title ~= "" and p.title or p.label, app = r.effective_app or r.app, tasks = tasks, since = epoch(r.updated_at),
+          what = r.state == "blocked" and (r.kind or "blocked") or r.state, text = r.msg or r.title or "" }
+      end
+    end
+    done(agents)
+  end)
+end
+
+function M.ago(t)
+  local s = math.max(0, os.time() - t)
+  return s < 60 and s .. "s" or s < 3600 and math.floor(s / 60) .. "m" or s < 86400 and ("%dh%02dm"):format(math.floor(s / 3600), math.floor(s % 3600 / 60))
+    or math.floor(s / 86400) .. "d"
+end
+
 -- A block cannot send a notification itself, so a short-lived terminal outside every window does.
 -- One that could not be sent is kept, and tried again after the next command.
 local function send(self, title, body)

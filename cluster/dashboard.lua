@@ -1,9 +1,10 @@
--- Opens a "cluster" window with the Slurm, agents and corral blocks when the Rex server starts.
+-- Opens a "cluster" window with the Slurm, project, agents and corral blocks when the Rex server starts.
 -- Rex itself brings windows back after a restart, so this only acts when a block is in no session: on a
 -- fresh server, or when it was closed. It acts once per server start, so a window you close stays closed
 -- until the next one (rex config reload does not reopen it). Loaded by cluster.lua.
 
 local JOBS, AGENTS, CORRAL = "com.loulou.cluster.jobs", "com.loulou.cluster.agents", "com.loulou.cluster.corral"
+local PROJECT = "com.loulou.cluster.project"
 local SESSION = "cluster"        -- created only when the server has no session at all
 local WAIT = 5                   -- seconds for Rex to finish restoring its sessions
 
@@ -42,12 +43,13 @@ local function open()
     for _, b in ipairs(r.blocks or {}) do have[b.flavor or ""] = true end
   end
 
-  -- jobs on top, agents and corral side by side below; whichever are missing
+  -- jobs on top, the projects under them, agents and corral side by side at the bottom; whichever are missing.
+  if #(require("cluster.common").settings.projects or {}) == 0 then have[PROJECT] = true end
   local function node(flavor, label) return not have[flavor] and { block = { flavor = flavor, label = label } } or nil end
   local function join(direction, ratio, a, b)
     return a and b and { split = { direction = direction, ratio = ratio, before = a, after = b } } or a or b
   end
-  local layout = join("vertical", 0.62, node(JOBS, "jobs"),
+  local layout = join("vertical", 0.66, join("vertical", 0.74, node(JOBS, "jobs"), node(PROJECT, "projects")),
     join("horizontal", 0.55, node(AGENTS, "agents"), node(CORRAL, "corral")))
   local ok = true
   if layout then

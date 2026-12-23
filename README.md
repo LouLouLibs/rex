@@ -15,11 +15,12 @@ A Rex setup for a Mac and a Slurm cluster (MSI, University of Minnesota). The re
 | `com.loulou.cluster.jobs` | `slurm.lua` | Slurm jobs: logs, priority, cancel, watches, time and memory warnings, storage |
 | `com.loulou.cluster.agents` | `agents.lua` | Coding agents in every session, and what waits for you |
 | `com.loulou.cluster.corral` | `init.lua` | Corral sessions: shell, log, stop |
+| `com.loulou.cluster.project` | `project.lua` | The project of this session: what is new since you looked, what needs you, jobs, agents, pull requests, git, newest results. In any other session, one line per project |
 | `com.loulou.cluster.approve` | `approve.lua` | Floating pane that approves or denies jobs a corral session submitted |
 
-Press `?` in a block for its keys. `dashboard.lua` opens the first three in a `cluster` window when the server starts.
+Press `?` in a block for its keys. `dashboard.lua` opens all but the last in a `cluster` window when the server starts.
 `common.lua` (background commands, notifications) and `ui.lua` (keys, help) are shared. `agents-status.lua`,
-`shared-folders.py` and `scratch-scan.sh` are run by the blocks and only read.
+`shared-folders.py`, `project-scan.py` and `scratch-scan.sh` are run by the blocks and only read.
 
 Written for Rex 1.1.0-preview.2, whose block API is experimental and undocumented. After an edit,
 `rex config reload` only notices changes to `cluster/init.lua`; for the other files:
@@ -62,9 +63,17 @@ or let [chezmoi](https://www.chezmoi.io) keep the clone, with this in `.chezmoie
 
 Both files are optional.
 
-- `cluster.lua`: folders to search for commands (`corral`, `lnav`, ...) before the usual ones:
+- `cluster.lua`: `path`, folders to search for commands (`corral`, `lnav`, ...) before the usual ones, and `projects`, for
+  the project block. `session` is the label of the Rex session where you work on it. Repositories are found from the git
+  checkouts in `paths` (the folder itself, or those directly in it); pull requests need `gh`, logged in. `skip` names
+  folders not to search for results.
 
-      return { path = { "/projects/standard/GROUP/USER/.local/bin" } }
+      return {
+        path = { "/projects/standard/GROUP/USER/.local/bin" },
+        projects = {
+          { name = "Paper", session = "Paper", paths = { "/projects/standard/GROUP/USER/paper" }, skip = { "archive" } },
+        },
+      }
 
 - `threads_hosts.tsv`, for `rex-threads`: one machine per line, its atuin host id, a tab, and its Rex label
   (`local` for the Mac itself).

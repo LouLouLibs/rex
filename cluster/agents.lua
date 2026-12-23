@@ -13,7 +13,6 @@ local MOVE = U.MOVE
 local EVERY = 5            -- seconds between looks
 local PATIENCE = 20        -- an agent must wait this long before it notifies, so prompts you answer at once stay quiet
 local SHARED_EVERY, SHARED_WINDOW = 60, 3600   -- how often to look for shared checkouts, and how far back
-local STATUS = C.HOME .. "/.config/rex/cluster/agents-status.lua"
 local SHARED = C.HOME .. "/.config/rex/cluster/shared-folders.py"
 
 local style = rex.tui.style
@@ -32,16 +31,7 @@ local LOOK = {
 local function look(r) return LOOK[r.what] or { 6, r.what, S.dim } end
 local function waiting(r) return look(r)[1] == 1 end
 
-local function epoch(iso)
-  local y, mo, d, h, mi, s = (iso or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
-  if not y then return os.time() end
-  return os.time{ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) }
-end
-local function ago(t)
-  local s = math.max(0, os.time() - t)
-  return s < 60 and s .. "s" or s < 3600 and math.floor(s / 60) .. "m" or s < 86400 and ("%dh%02dm"):format(math.floor(s / 3600), math.floor(s % 3600 / 60))
-    or math.floor(s / 86400) .. "d"
-end
+local ago = C.ago
 
 local function who(r) return (r.app or ""):lower():find("codex", 1, true) and "Codex" or (r.app or ""):lower():find("claude", 1, true) and "Claude" or "An agent" end
 
@@ -82,26 +72,9 @@ local function rebuild(self)
 end
 
 local function load_agents(self)
-  C.run(self, "agents", { "env", "REX_AUTOSTART=0", "rex", "do", STATUS }, function(out, err)
+  C.agents(self, function(agents, err)
     self.err = err
-    if not out then return end
-    local agents = {}
-    for line in out:gmatch("[^\n]+") do
-      local ok, p = pcall(rex.json.decode, line)
-      if ok and type(p) == "table" then
-        -- The record without an id is the program itself; the others are its background tasks. One of those can
-        -- be the part that waits for you.
-        local root, block, tasks = nil, nil, 0
-        for _, r in ipairs(p.records) do
-          if r.state == "blocked" and (not block or not r.id) then block = r end
-          if not r.id then root = r elseif r.state == "working" then tasks = tasks + 1 end
-        end
-        local r = block or root or p.records[1]
-        agents[#agents + 1] = { id = p.block_id, session_id = p.session_id, window_id = p.window_id, where = p.session,
-          name = p.title ~= "" and p.title or p.label, app = r.effective_app or r.app, tasks = tasks, since = epoch(r.updated_at),
-          what = r.state == "blocked" and (r.kind or "blocked") or r.state, text = r.msg or r.title or "" }
-      end
-    end
+    if not agents then return end
     self.agents, self.at = agents, os.date("%H:%M:%S")
     rebuild(self)
   end)
@@ -132,35 +105,6 @@ end
 local function load_held(self) approve.load(self, function() rebuild(self) end) end
 
 -- ------------------------------------------------------------------ actions
--- Show a pane: focus it, then ask the Rex app to switch to its session and window.
-local function jump(self, r)
-  local at = { session_id = r.session_id }
-  local ok, err = rex.call("session.attach", at)
-  if ok then ok, err = rex.call("session.focus_block", { session_id = r.session_id, block_id = r.id }) end
-  if not ok then self.msg = "could not go there: " .. tostring(err); return end
-  local list = rex.call("client.list", {})
-  local app
-  for _, c in ipairs(list and list.clients or {}) do
-    if c.info and c.info.kind == "app" then app = app or c.client_id end
-  end
-  -- with several apps connected, the one this block is shown in
-  local me = rex.block(self.id)
-  if me then
-    local bs = rex.call("session.list_blocks", { session_id = me.session_id })
-    for _, b in ipairs(bs and bs.blocks or {}) do
-      if b.block_id == self.id then
-        for _, c in ipairs(list and list.clients or {}) do
-          if c.client_id == b.owner and c.info and c.info.kind == "app" then app = b.owner end
-        end
-      end
-    end
-  end
-  if not app then self.msg = "focused it, but no Rex app is connected to show it"; return end
-  ok, err = rex.call("client.perform", { client_id = app, action = "session.select", timeout_ms = 3000,
-    args = { session_id = r.session_id, window_id = r.window_id } })
-  if not ok then self.msg = "the Rex app did not switch: " .. tostring(err) end
-end
-
 -- ------------------------------------------------------------------ drawing
 local function keys_line(f, y, ...) U.keys(f, y, "", ...) end
 
@@ -230,7 +174,7 @@ end
 -- ------------------------------------------------------------------ keys
 local function open_row(self, r)
   if not r then return end
-  if r.job then approve.open(self, r.job) elseif r.root then self.look = r else jump(self, r) end
+  if r.job then approve.open(self, r.job) elseif r.root then self.look = r else C.jump(self, r) end
 end
 
 rex.block_type{

@@ -3,6 +3,7 @@
 --   rex block new com.loulou.cluster.jobs      my jobs, running and finished
 --   rex block new com.loulou.cluster.agents    coding agents, and jobs waiting for approval
 --   rex block new com.loulou.cluster.corral    corral sessions
+--   rex block new com.loulou.cluster.project   what is new, waiting and running in the project of this session
 --   (com.loulou.cluster.approve is the floating pane those two open to approve a held job)
 --
 -- Loaded by the rex.plugin line in ../init.lua. After an edit to this file: rex config reload. That does not notice
@@ -12,6 +13,7 @@
 
 require("cluster.slurm")       -- the jobs block
 require("cluster.agents")      -- the agents block
+require("cluster.project")     -- one project, or all of them
 require("cluster.dashboard")   -- opens the blocks when the server starts
 
 local C = require("cluster.common")

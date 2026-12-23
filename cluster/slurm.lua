@@ -16,6 +16,7 @@ local FAST, MEM, SLOW, PRIO = 5, 15, 30, 60    -- seconds between squeue, sstat,
 -- Warnings. A job is near its end at 15 minutes left, or at a fifth of its limit if that is shorter. The job
 -- that runs Rex itself warns a day and an hour ahead, because it takes every pane with it.
 local LEFT_WARN, LEFT_SHARE, HOST_WARN = 900, 0.2, { 3600, 86400 }
+local DONE_ROWS = 6                            -- finished jobs shown until f is pressed
 local MEM_WARN = 0.9                           -- share of the requested memory
 local SCRATCH = "/scratch.global/" .. USER
 local SCAN = HOME .. "/.local/state/rex-cluster/scratch.tsv"
@@ -1250,16 +1251,23 @@ local function draw_list(self, f)
   end
   if #self.done_view > 0 and bar.height >= 4 then
     local head, t = bar:cut_top(2)
-    head:print(2, 2, S.dim(("Finished (last %dh)   %s%d"):format(self.hours, self.in_done and self.done_cur .. " of " or "", #self.done_view)))
+    local n, short_list = #self.done_view, not (self.all_done or self.only or self.filter ~= "")
+    x = head:print(2, 2, S.dim(("Finished (last %dh)   %s%d"):format(self.hours, self.in_done and self.done_cur .. " of " or "", n)))
+    if n > DONE_ROWS and (short_list or self.all_done) then
+      x = head:print(x + 2, 2, S.key("f")); head:print(x, 2, S.dim(short_list and (" shows all, not just %d"):format(DONE_ROWS) or " shows fewer"))
+    end
+    if short_list then t = t:cut_top(math.min(t.height, DONE_ROWS + 1)) end
+    local noted, today = false, os.date("%Y-%m-%d")
+    for _, j in ipairs(self.done_view) do if j.comment ~= "NA" then noted = true end end
     local cols = { { title = "  JobID" }, { title = "State" }, { title = "Job Name", max_width = math.min(name_w, 40) } }
-    if wide then cols[#cols + 1] = { title = "Comment", max_width = 30 } end
-    for _, c in ipairs{ { title = "End Time" }, { title = "Elapsed", align = "right" }, { title = "Mem", align = "right" }, { title = "CPU", align = "right" } } do cols[#cols + 1] = c end
+    if wide and noted then cols[#cols + 1] = { title = "Comment", max_width = 30 } end
+    for _, c in ipairs{ { title = "Ended", align = "right" }, { title = "Elapsed", align = "right" }, { title = "Mem", align = "right" }, { title = "CPU", align = "right" } } do cols[#cols + 1] = c end
     t:list{ items = self.done_view, columns = cols, selected = self.in_done and self.done_cur or nil, selected_style = S.sel2,
       row = function(j)
         local m, c = mem_frac(j.peak, j.req, j.ncpu), cpu_frac(j)
         local r = { S.dim("  " .. j.id), (STATE[j.state] or S.dim)(j.state), S.dim(j.name) }
-        if wide then r[#r + 1] = S.dim(j.comment) end
-        for _, v in ipairs{ S.dim((j.stop:gsub("T", " "))), S.dim(short(j.used)), m and mem_style(m)(pct(m)) or "", c and cpu_style(c)(pct(c)) or "" } do r[#r + 1] = v end
+        if wide and noted then r[#r + 1] = S.dim(j.comment) end
+        for _, v in ipairs{ S.dim((j.stop:sub(1, 10) == today and "" or j.stop:sub(6, 10) .. " ") .. j.stop:sub(12, 16)), S.dim(short(j.used)), m and mem_style(m)(pct(m)) or "", c and cpu_style(c)(pct(c)) or "" } do r[#r + 1] = v end
         return r
       end }
   end
@@ -1323,6 +1331,7 @@ local function key_list(self, k)
   elseif k == "/" then self.typing = true
   elseif k == "s" then self.sort = self.sort % #SORTS + 1; rebuild(self)
   elseif k == "g" then self.group = not self.group; rebuild(self)
+  elseif k == "f" then self.all_done = not self.all_done
   elseif k == "d" then self.alerts = {}
   elseif k == "r" then load_live(self); load_mem(self); load_done(self); load_prio(self) end
 end
@@ -1332,7 +1341,7 @@ local HELP = {
   { "w", "watch: tell me when it starts and ends" }, { "c", "copy its submit command" }, { "p", "queue priority" },
   "Logs", { "enter", "open in a pane below" }, { "O", "same, but stay here" }, { "o", "last lines, in this pane" },
   { "l", "lnav" }, { "t", "tailspin" }, { "e", "editor" },
-  "View", { "!", "only what needs attention" }, { "/", "filter by any column" }, { "s", "sort" }, { "g", "group arrays" },
+  "View", { "!", "only what needs attention" }, { "/", "filter by any column" }, { "s", "sort" }, { "g", "group arrays" }, { "f", "all finished jobs, or the newest few" },
   { "u", "storage" }, { "d", "dismiss alerts" }, { "r", "refresh now" },
   "Move", { "j/k", "down, up" }, { "PgUp/PgDn", "ten rows" }, { "home/end", "first, last" },
   { "Esc", "clear marks, then !, then filter" }, { "q", "back, or close the block" },
