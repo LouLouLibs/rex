@@ -21,6 +21,8 @@ WHAT COMES BACK
 SAFETY
   cutover/restart/rollback end every program in every pane, so they ask first (or take --yes),
   then continue in a detached process that survives the pane it was started from.
+  rollback changes nothing if DIR has no saved state, if the server runs but does not answer, or
+  (without --force) if a Claude session is busy.
   If the new version does not start, or the layout differs, cutover rolls back by itself.
   Versions live in ~/local/rex/VERSION/bin/rex; ~/local/bin/rex is a symlink to one of them.
   While the server is down the symlink points nowhere, so that a reconnecting client cannot
@@ -220,6 +222,17 @@ def find_server():
     return found[0]
 
 
+def servers(endpoint):
+    """Pids of the server processes for this endpoint, whether they answer or not."""
+    out = []
+    for pid, p in procs().items():
+        a = argv_of(pid)
+        if (p['state'] != 'Z' and base(a) == 'rex' and a[1:3] == ['server', 'run']
+                and '--listen' in a[:-1] and a[a.index('--listen') + 1] == endpoint):
+            out.append(pid)
+    return out
+
+
 def claude_info(pid, cwd):
     """Session id of a running Claude Code, from the file it keeps for its pid."""
     try:
@@ -277,6 +290,21 @@ def pane_record(block, session, window, label, pid, table):
     return r
 
 
+def pane_records(lay, server_pid):
+    """What runs in every pane of a running server."""
+    own, table = pane_procs(server_pid), procs()
+    recs = []
+    for s, w, b, label in panes(lay):
+        if b not in own:
+            recs.append(dict(block=b, session=s['session'], session_label=s['label'],
+                             window_label=w['label'], label=label, shell_pid=None, shell_cwd=None,
+                             program=None, program_cwd=None, relaunch=None, claude=None,
+                             note='no process found'))
+        else:
+            recs.append(pane_record(b, s, w, label, own[b], table))
+    return recs
+
+
 def sha(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -323,17 +351,8 @@ def capture(scrollback=True):
     d = '%s/%s' % (SAVES, time.strftime('%Y%m%d-%H%M%S'))
     os.makedirs(d)
     rex = Rex(binary, ep)
-    status, lay, table = rex.alive(), layout(rex), procs()
-    own = pane_procs(pid)
-    recs = []
-    for s, w, b, label in panes(lay):
-        if b not in own:
-            recs.append(dict(block=b, session=s['session'], session_label=s['label'],
-                             window_label=w['label'], label=label, shell_pid=None, shell_cwd=None,
-                             program=None, program_cwd=None, relaunch=None, claude=None,
-                             note='no process found'))
-        else:
-            recs.append(pane_record(b, s, w, label, own[b], table))
+    status, lay = rex.alive(), layout(rex)
+    recs = pane_records(lay, pid)
     env = {k: v for k, v in environ_of(pid).items() if not k.startswith('REX_')}
     i = argv.index('--listen')
     m = dict(host=os.uname().nodename, taken=time.strftime('%Y-%m-%dT%H:%M:%S%z'), pid=pid,
@@ -584,6 +603,27 @@ def do_cutover(d, m, target):
     return finish(rex, m, d)
 
 
+def check_rollback(d, m, force):
+    """Everything that can stop a rollback, before it ends a single program."""
+    cold = d + '/state-cold'
+    if not os.path.isdir(cold) or not os.listdir(cold):
+        die('no saved state (state-cold) in %s: only cutover and restart save one, '
+            'capture does not. Nothing was changed.' % d)
+    pids = servers(m['endpoint'])
+    if not pids:
+        return                                  # stopped or crashed: nothing to end
+    if len(pids) > 1:
+        die('%d servers run at %s: %s. Nothing was changed.' % (len(pids), m['endpoint'], pids))
+    rex = Rex(os.path.realpath('/proc/%d/exe' % pids[0]), m['endpoint'])
+    st = rex.alive() or rex.alive()             # a second chance for a slow one
+    if not st or st['pid'] != pids[0]:
+        die('server %d is running but does not answer. Its databases cannot be replaced under it: '
+            'wait for it, or stop it yourself first. Nothing was changed.' % pids[0])
+    b = busy(dict(panes=pane_records(layout(rex), pids[0])))
+    if b and not force:
+        die('Claude is busy in:\n  %s\nWait, or use --force.' % '\n  '.join(b))
+
+
 def do_rollback(d, m, current=None):
     say('rolling back to', m['binary'])
     binary = m['binary']
@@ -597,6 +637,10 @@ def do_rollback(d, m, current=None):
             st = r and r.alive()
             if st:
                 stop(r, st['pid']); break
+        # No answer is not the same as stopped.
+        left = servers(m['endpoint'])
+        if left:
+            raise RuntimeError('server %s still runs and does not answer; its state was not replaced' % left)
         restore_state(d)
         rex = start(m, binary)
     finally:
@@ -692,6 +736,7 @@ def main():
         d, m = load(a.dir)
         if m['host'] != os.uname().nodename:
             die('saved on %s, this is %s' % (m['host'], os.uname().nodename))
+        check_rollback(d, m, a.force)
         confirm(a.yes, 'This ends every program in every Rex pane and returns to the state of %s.' % m['taken'])
         current = os.path.realpath(LINK)
         return detach(d, lambda: do_rollback(d, m, current if os.path.exists(current) else None))
