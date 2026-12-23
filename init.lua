@@ -9,4 +9,5 @@ if exists("/System/Library/CoreServices/SystemVersion.plist") then
   require("mac")                                         -- mac/init.lua: search, rexdiff, plugins
 elseif exists("/usr/bin/squeue") then
   rex.plugin{ name = "cluster", module = "cluster" }     -- cluster/init.lua: the blocks for Slurm, agents and corral
+  require("cluster.actions")                             -- the same blocks in the command palette
 end

@@ -18,6 +18,9 @@ A Rex setup for a Mac and a Slurm cluster (MSI, University of Minnesota). The re
 | `com.loulou.cluster.project` | `project.lua` | The project of this session: what is new since you looked, what needs you, jobs, agents, pull requests, git, newest results. In any other session, one line per project |
 | `com.loulou.cluster.approve` | `approve.lua` | Floating pane that approves or denies jobs a corral session submitted |
 
+To open one beside the pane you are in, search "block" in Rex's command palette (`actions.lua`); the list also has
+Rex's own file browser, started in the pane's folder.
+
 Press `?` in a block for its keys. `dashboard.lua` opens all but the last in a `cluster` window when the server starts.
 `common.lua` (background commands, notifications) and `ui.lua` (keys, help) are shared. `agents-status.lua`,
 `shared-folders.py`, `project-scan.py` and `scratch-scan.sh` are run by the blocks and only read.
