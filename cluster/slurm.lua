@@ -112,6 +112,23 @@ local function cpu_frac(j)
   if j.secs > 0 and j.ncpu > 0 and (j.cputime or 0) > 0 then return j.cputime / (j.secs * j.ncpu) end
 end
 
+-- Colors by comment. corral marks a cage's job "corral" and a job sent from it "corral:<the cage's job id>",
+-- so a cage and its jobs share a color. Any other comment has one color per text. Colors go out in the order
+-- the keys are first seen, and a key keeps its color as long as the block lives.
+local HUES = { "#5fafff", "#d787ff", "#5fd7af", "#ffaf5f", "#ff87af", "#afaf5f", "#87afaf", "#af87ff" }
+for i, h in ipairs(HUES) do HUES[i] = style{ fg = h } end
+local hue_of, hue_n = {}, 0
+local function comment_style(j)
+  local c = j.comment
+  if c == "NA" then return S.dim end
+  local key = c:match("^corral:(%d+)") or (c == "corral" and j.id) or c
+  if not hue_of[key] then
+    hue_n = hue_n + 1
+    hue_of[key] = HUES[(hue_n - 1) % #HUES + 1]
+  end
+  return hue_of[key]
+end
+
 -- The job this Rex server runs in (from its cgroup). Cancelling it would end Rex and every pane.
 local HOST_JOB = (slurp("/proc/self/cgroup") or ""):match("/job_(%d+)")
 
@@ -1227,7 +1244,7 @@ local function draw_list(self, f)
           mem = fr and mem_style(fr)(("%.1fG %s"):format(u, pct(fr))) or u and u > 0 and ("%.1fG"):format(u) or "–"
         end
         local r = { mark and S.danger("✓ " .. j.id) or self.state.watch[watch_id(j)] and S.key("◉ " .. j.id) or "  " .. j.id, (STATE[j.state] or S.plain)(j.state), j.name }
-        if wide then r[#r + 1] = j.comment end
+        if wide then r[#r + 1] = comment_style(j)(j.comment) end
         local _, near = time_left(j)
         r[#r + 1] = near and S.danger(short(j.left)) or short(j.left)
         for _, v in ipairs{ short(j.used), j.node } do r[#r + 1] = v end
