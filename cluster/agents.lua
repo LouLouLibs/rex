@@ -22,13 +22,15 @@ local S = {
   good = style{ fg = "#87d787" }, busy = style{ fg = "#5fafff" }, plain = style{}, bold = style{ bold = true },
   sel = style{ bg = "#444444" },
 }
--- order in the list, text, style
+-- order in the list, text, style, symbol
+local I = U.ICON
 local LOOK = {
-  held = { 1, "JOB HELD", S.danger }, permission = { 1, "APPROVE", S.danger }, question = { 1, "QUESTION", S.danger },
-  auth = { 1, "LOG IN", S.danger }, blocked = { 1, "WAITING", S.danger }, error = { 2, "error", S.warn }, shared = { 2, "SHARED", S.warn },
-  done = { 3, "done", S.good }, idle = { 4, "idle", S.dim }, working = { 5, "working", S.busy },
+  held = { 1, "JOB HELD", S.danger, I.hold }, permission = { 1, "APPROVE", S.danger, I.hold }, question = { 1, "QUESTION", S.danger, I.ask },
+  auth = { 1, "LOG IN", S.danger, I.key }, blocked = { 1, "WAITING", S.danger, I.hold }, error = { 2, "error", S.warn, I.fail },
+  shared = { 2, "SHARED", S.warn, I.shared }, done = { 3, "done", S.good, I.ok }, idle = { 4, "idle", S.dim, I.idle },
+  working = { 5, "working", S.busy, I.run },
 }
-local function look(r) return LOOK[r.what] or { 6, r.what, S.dim } end
+local function look(r) return LOOK[r.what] or { 6, r.what, S.dim, " " } end
 local function waiting(r) return look(r)[1] == 1 end
 
 local ago = C.ago
@@ -132,6 +134,7 @@ local HELP = {
   "A shared checkout", { "i", "stop warning about it" },
   "Move", { "j/k", "down, up" }, { "PgUp/PgDn", "ten rows" }, { "home/end", "first, last" }, { "q", "back, or close the block" },
 }
+U.legend(HELP, "hold", "ask", "key", "fail", "shared", "ok", "idle", "run")
 
 local function draw(self, f)
   if self.help then return U.draw_help(self, f, "Agents", HELP) end
@@ -156,13 +159,13 @@ local function draw(self, f)
   if #self.rows == 0 then body:print(2, 1, S.dim(self.at and "No agents running." or "Loading..."))
   else
     local wide = f.width >= 100
-    local cols = { { title = " State", min_width = 9 }, { title = "Where", max_width = wide and 20 or 12 }, { title = "Name", max_width = wide and 44 or 24 },
+    local cols = { { title = " State", min_width = 11 }, { title = "Where", max_width = wide and 20 or 12 }, { title = "Name", max_width = wide and 44 or 24 },
       { title = "For", align = "right" } }
     if wide then cols[#cols + 1] = { title = "What", max_width = math.max(20, f.width - 86) } end
     body:list{ items = self.rows, columns = cols, selected = self.cur, selected_style = S.sel,
       row = function(r)
         local l = look(r)
-        local cells = { l[3](" " .. l[2]), r.where, r.name .. (r.tasks > 0 and (" +%d"):format(r.tasks) or ""), ago(r.since) }
+        local cells = { l[3](" " .. l[4] .. " " .. l[2]), r.where, r.name .. (r.tasks > 0 and (" +%d"):format(r.tasks) or ""), ago(r.since) }
         if wide then cells[#cells + 1] = S.dim((r.text:gsub("%c", " "))) end
         return cells
       end }

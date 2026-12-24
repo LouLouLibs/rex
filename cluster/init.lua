@@ -36,11 +36,14 @@ local STATES = {
   RUNNING = S.good, COMPLETED = S.good, PENDING = S.wait, CONFIGURING = S.wait, COMPLETING = S.wait,
   SUSPENDED = S.wait, CANCELLED = S.dim, ENDED = S.dim,
 }
-local SHORT = { RUNNING = "R", PENDING = "PD", CONFIGURING = "CF", COMPLETING = "CG", COMPLETED = "CD", CANCELLED = "CA",
-  ENDED = "–", FAILED = "F", TIMEOUT = "TO", OUT_OF_MEMORY = "OOM" }
+-- A narrow pane has room for the symbol only; a state without one keeps its first two letters.
+local function short_state(s)
+  local icon = U.job_icon(s)
+  return (STATES[s] or S.bad)(icon ~= " " and icon or s:sub(1, 2))
+end
 local function state_span(s)
   s = s ~= "" and s or "?"
-  return (STATES[s] or S.bad)(s)
+  return (STATES[s] or S.bad)(U.job_icon(s) .. " " .. s)
 end
 
 -- ------------------------------------------------------------------ helpers
@@ -216,6 +219,7 @@ local HELP = {
   { "b", "jobs its agents want approved" }, { "x", "stop it (asks first)" }, { "a", "show ended ones too" }, { "m", "the full corral ls" }, { "r", "refresh now" },
   "Move", { "j/k", "down, up" }, { "PgUp/PgDn", "ten rows" }, { "home/end", "first, last" }, { "q", "close the block" },
 }
+U.legend(HELP, "run", "queue", "move", "hold", "ok", "fail", "time", "mem", "node", "cancel", "idle")
 
 rex.block_type{
   name = "com.loulou.cluster.corral",
@@ -296,9 +300,9 @@ rex.block_type{
     if not slim then col(" PROJECT", function(r) return " " .. r.PROJECT end, { max_width = wide and 28 or 16 }) end
     col(slim and " SESSION" or "SESSION", function(r)
       return slim and " " .. (r.SESSION ~= "-" and r.SESSION or r.PROJECT) or r.SESSION end, { max_width = slim and 12 or 16 })
-    col(slim and "ST" or "STATE", function(r) return slim and (STATES[r.STATE] or S.bad)(SHORT[r.STATE] or r.STATE:sub(1, 2)) or state_span(r.STATE) end)
+    col(slim and "ST" or "STATE", function(r) return slim and short_state(r.STATE) or state_span(r.STATE) end)
     col("JOB", function(r) return wide and r["JOB/WHERE"] or r.job or r["JOB/WHERE"] end)
-    if #self.held > 0 then col(slim and "?" or "HELD", function(r) local n = holds(r); return n > 0 and S.alert(tostring(n)) or "" end, { align = "right" }) end
+    if #self.held > 0 then col(slim and "?" or "HELD", function(r) local n = holds(r); return n > 0 and S.alert(U.ICON.hold .. " " .. n) or "" end, { align = "right" }) end
     col("LEFT", function(r) return r.LEFT end, { align = "right" })
     if wide then
       for _, c in ipairs{ "ELAPSED", "CPUS", "MEM" } do col(c, function(r) return r[c] end, { align = "right" }) end

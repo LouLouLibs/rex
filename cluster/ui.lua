@@ -6,6 +6,42 @@ local M = {}
 local style = rex.tui.style
 local KEY, DIM, LABEL = style{ bold = true, fg = "#ffaf5f" }, style{ fg = "#767676" }, style{ bold = true, fg = "#87d7ff" }
 
+-- Status symbols, the same in every block. Text symbols, one cell wide, so they are as big as the letters and take
+-- the color of their state. Not emojis: a terminal draws those two cells wide and as tall as the line.
+local ICON = {
+  run = "●", queue = "◌", hold = "!", stuck = "⊗", dep = "⇢", move = "↻", pause = "‖", ok = "✓", fail = "✗", time = "◷",
+  mem = "▮", node = "⌁", cancel = "⊘", idle = "○", ask = "?", key = "⚷", shared = "⇄", cage = "▣", new = "+", merged = "⋈",
+  edit = "✎",
+}
+local MEANS = {
+  run = "running, working", queue = "waiting in the queue", hold = "held: needs you", stuck = "will not start by itself",
+  dep = "waits for another job", move = "starting or ending", pause = "suspended or preempted", ok = "finished well", fail = "failed",
+  time = "out of time, or nearly", mem = "out of memory, or nearly", node = "the node failed", cancel = "cancelled or closed",
+  idle = "idle or ended", ask = "asks you a question", key = "needs a login", shared = "two agents, one checkout",
+  cage = "a corral session", new = "new pull request", merged = "merged", edit = "uncommitted changes",
+}
+M.ICON = ICON
+local JOB = { RUNNING = "run", PENDING = "queue", CONFIGURING = "move", COMPLETING = "move", SUSPENDED = "pause", PREEMPTED = "pause",
+  COMPLETED = "ok", FAILED = "fail", TIMEOUT = "time", DEADLINE = "time", OUT_OF_MEMORY = "mem", NODE_FAIL = "node", BOOT_FAIL = "node",
+  CANCELLED = "cancel", ENDED = "idle" }
+
+-- The symbol of a Slurm state. why: Slurm's reason, for a pending job. A blank for a state without one.
+function M.job_icon(state, why)
+  if state == "PENDING" and why then
+    if why:find("Held", 1, true) then return ICON.hold end
+    if why:find("Never", 1, true) then return ICON.stuck end
+    if why:find("Dependency", 1, true) then return ICON.dep end
+  end
+  return ICON[JOB[state]] or " "
+end
+
+-- Help entries for these symbols, to append to a block's help list.
+function M.legend(list, ...)
+  list[#list + 1] = "Symbols"
+  for _, k in ipairs{ ... } do list[#list + 1] = { ICON[k], MEANS[k] } end
+  return list
+end
+
 -- How far a key moves; the caller keeps the result within its list. home and end are larger than any list.
 M.MOVE = { j = 1, down = 1, k = -1, up = -1, pagedown = 10, pageup = -10, home = -1e6, ["end"] = 1e6, G = 1e6 }
 

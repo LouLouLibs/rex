@@ -129,6 +129,22 @@ local function comment_style(j)
   return hue_of[key]
 end
 
+-- The state with its symbol. An array drawn as one row takes the symbol of its most active tasks.
+local function state_icon(j)
+  if not j.group then return U.job_icon(j.state, j.node) end
+  local s = j.group.states
+  return U.job_icon(s.RUNNING and "RUNNING" or s.PENDING and "PENDING" or next(s))
+end
+-- Red for a pending job that needs you: its symbol alone is easy to miss.
+local function state_style(j)
+  local icon = state_icon(j)
+  return (icon == U.ICON.hold or icon == U.ICON.stuck) and S.danger or STATE[j.state] or S.plain
+end
+local function comment_text(j)
+  if j.comment == "corral" then return U.ICON.cage .. " corral" end
+  return j.comment:match("^corral:%d") and "↳ " .. j.comment or j.comment
+end
+
 -- The job this Rex server runs in (from its cgroup). Cancelling it would end Rex and every pane.
 local HOST_JOB = (slurp("/proc/self/cgroup") or ""):match("/job_(%d+)")
 
@@ -386,7 +402,7 @@ check_limits = function(self)
     if j.state == "RUNNING" then
       running[j.id] = true
       local host = j.id == HOST_JOB
-      local name = host and "the job running Rex" or (j.name:gsub("^corral%-", "corral session "))
+      local name = host and "the job running Rex" or (j.comment == "corral" and "corral session " or "") .. j.name
       local left, near = time_left(j)
       if near then
         local key = "time " .. j.id
@@ -1188,8 +1204,8 @@ local function draw_list(self, f)
   local y = 3
   for i, a in ipairs(self.alerts) do
     if i == 4 then f:print(2, y, S.danger(("✖ … and %d more"):format(#self.alerts - 3))); y = y + 1; break end
-    if a.warn then f:print(2, y, S.warn(("⚠ %s %s  %s: %s (at %s)"):format(a.warn, a.id, a.name, a.text, a.clock)))
-    else f:print(2, y, S.danger(("✖ %s %s  %s at %s"):format(a.state, a.id, a.name, a.stop:sub(12, 16)))) end
+    if a.warn then f:print(2, y, S.warn(("%s %s %s  %s: %s (at %s)"):format(a.warn == "TIME" and U.ICON.time or U.ICON.mem, a.warn, a.id, a.name, a.text, a.clock)))
+    else f:print(2, y, S.danger(("%s %s %s  %s at %s"):format(U.job_icon(a.state), a.state, a.id, a.name, a.stop:sub(12, 16)))) end
     y = y + 1
   end
   if #self.alerts > 0 then f:print(4, y, S.dim("press d to dismiss")); y = y + 1 end
@@ -1243,10 +1259,10 @@ local function draw_list(self, f)
           local fr = mem_frac(u, self.req[j.id], int(j.cpus))
           mem = fr and mem_style(fr)(("%.1fG %s"):format(u, pct(fr))) or u and u > 0 and ("%.1fG"):format(u) or "–"
         end
-        local r = { mark and S.danger("✓ " .. j.id) or self.state.watch[watch_id(j)] and S.key("◉ " .. j.id) or "  " .. j.id, (STATE[j.state] or S.plain)(j.state), j.name }
-        if wide then r[#r + 1] = comment_style(j)(j.comment) end
+        local r = { mark and S.danger("✓ " .. j.id) or self.state.watch[watch_id(j)] and S.key("◉ " .. j.id) or "  " .. j.id, state_style(j)(state_icon(j) .. " " .. j.state), j.name }
+        if wide then r[#r + 1] = comment_style(j)(comment_text(j)) end
         local _, near = time_left(j)
-        r[#r + 1] = near and S.danger(short(j.left)) or short(j.left)
+        r[#r + 1] = near and S.danger(U.ICON.time .. " " .. short(j.left)) or short(j.left)
         for _, v in ipairs{ short(j.used), j.node } do r[#r + 1] = v end
         if not slim then r[#r + 1] = j.cpus end
         r[#r + 1] = j.req; r[#r + 1] = mem
@@ -1282,7 +1298,7 @@ local function draw_list(self, f)
     t:list{ items = self.done_view, columns = cols, selected = self.in_done and self.done_cur or nil, selected_style = S.sel2,
       row = function(j)
         local m, c = mem_frac(j.peak, j.req, j.ncpu), cpu_frac(j)
-        local r = { S.dim("  " .. j.id), (STATE[j.state] or S.dim)(j.state), S.dim(j.name) }
+        local r = { S.dim("  " .. j.id), (STATE[j.state] or S.dim)(state_icon(j) .. " " .. j.state), S.dim(j.name) }
         if wide and noted then r[#r + 1] = S.dim(j.comment) end
         for _, v in ipairs{ S.dim((j.stop:sub(1, 10) == today and "" or j.stop:sub(6, 10) .. " ") .. j.stop:sub(12, 16)), S.dim(short(j.used)), m and mem_style(m)(pct(m)) or "", c and cpu_style(c)(pct(c)) or "" } do r[#r + 1] = v end
         return r
@@ -1363,6 +1379,7 @@ local HELP = {
   "Move", { "j/k", "down, up" }, { "PgUp/PgDn", "ten rows" }, { "home/end", "first, last" },
   { "Esc", "clear marks, then !, then filter" }, { "q", "back, or close the block" },
 }
+U.legend(HELP, "run", "queue", "hold", "dep", "stuck", "move", "pause", "ok", "fail", "time", "mem", "node", "cancel", "cage")
 
 rex.block_type{
   name = "com.loulou.cluster.jobs",

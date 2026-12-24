@@ -9,6 +9,7 @@
 
 local C = require("cluster.common")
 local U = require("cluster.ui")
+local I = U.ICON
 local approve = require("cluster.approve")
 local PROJECTS = C.settings.projects or {}
 local SCAN = C.HOME .. "/.config/rex/cluster/project-scan.py"
@@ -89,7 +90,8 @@ local function job_row(g)
   local n_bad, why = 0, nil
   for state, n in pairs(g.bad) do n_bad = n_bad + n; why = why and why .. ", " .. (BAD[state] or state:lower()) or BAD[state] or state:lower() end
   local runs = g.ok + g.cancelled + n_bad
-  local cage = g.name:match("^corral%-")                 -- a session that reached its time limit is no failure
+  -- A corral session that reached its time limit is no failure. Its log tells it apart: sacct keeps no comment here.
+  local cage = (g.last.log or ""):match("/apptainer/.*job%-%d+%.log$")
   local pick = g.failed or g.last
   local text = g.name
   if runs == 1 then text = text .. (n_bad > 0 and " " .. (cage and "session ended: " or "") .. why or g.ok > 0 and " finished" or " was cancelled")
@@ -103,8 +105,9 @@ local function job_row(g)
   -- failed, but the newest run went well: not an alarm any more
   local fixed = n_bad > 0 and g.last.state == "COMPLETED"
   if fixed and runs > 1 then text = text .. "; the last one finished" end
-  local mark, st = "✓", S.good
-  if n_bad > 0 and not cage then mark, st = "✗", fixed and S.warn or S.danger elseif g.ok == 0 then mark, st = "·", S.dim end
+  local mark, st = I.ok, S.good
+  if n_bad > 0 and not cage then mark, st = fixed and I.ok or U.job_icon(g.failed.state), fixed and S.warn or S.danger
+  elseif g.ok == 0 then mark, st = n_bad > 0 and I.idle or I.cancel, S.dim end
   return { mark, st, text, right = (runs == 1 and g.last.secs > 0 and hm(g.last.secs) .. " · " or "") .. C.ago(g.last["end"]), at = g.last["end"],
     alarm = n_bad > 0 and not cage and not fixed, job = pick.id, log = pick.log }
 end
@@ -127,20 +130,20 @@ local function collect(self, p)
   for _, h in ipairs(self.held or {}) do
     if inside(p, type(h.info.project) == "string" and h.info.project or "") then
       s.held = s.held + 1
-      s.needs[#s.needs + 1] = { "!", S.danger, "approve job " .. h.name .. ": " .. clean(h.text), right = C.ago(h.since), held = h.job }
+      s.needs[#s.needs + 1] = { I.hold, S.danger, "approve job " .. h.name .. ": " .. clean(h.text), right = C.ago(h.since), held = h.job }
     end
   end
   for _, a in ipairs(self.agents or {}) do
     if a.where == p.session then
       if WAITS[a.what] then
         s.waiting = s.waiting + 1
-        s.needs[#s.needs + 1] = { "!", S.danger, clean(a.name) .. " " .. WAITS[a.what] .. (a.text ~= "" and ": " .. clean(a.text) or ""), right = C.ago(a.since), pane = a }
+        s.needs[#s.needs + 1] = { a.what == "question" and I.ask or a.what == "auth" and I.key or I.hold, S.danger, clean(a.name) .. " " .. WAITS[a.what] .. (a.text ~= "" and ": " .. clean(a.text) or ""), right = C.ago(a.since), pane = a }
       else
         local working = a.what == "working"
-        s.agents[#s.agents + 1] = { working and "●" or "○", working and S.busy or a.what == "error" and S.warn or S.dim,
+        s.agents[#s.agents + 1] = { working and I.run or a.what == "error" and I.fail or a.what == "done" and I.ok or I.idle, working and S.busy or a.what == "error" and S.warn or S.dim,
           clean(a.name) .. (a.tasks > 0 and (" (+%d in the background)"):format(a.tasks) or ""), note = a.what, right = C.ago(a.since), pane = a }
         if (a.what == "done" or a.what == "error") and a.since > s.since then
-          s.news[#s.news + 1] = { "●", a.what == "done" and S.good or S.warn, "agent " .. (a.what == "done" and "finished: " or "stopped with an error: ") .. clean(a.name),
+          s.news[#s.news + 1] = { a.what == "done" and I.ok or I.fail, a.what == "done" and S.good or S.warn, "agent " .. (a.what == "done" and "finished: " or "stopped with an error: ") .. clean(a.name),
             right = C.ago(a.since), at = a.since, pane = a }
         end
       end
@@ -155,14 +158,14 @@ local function collect(self, p)
   for _, j in ipairs(jobs and jobs.live or {}) do
     s.live = s.live + 1
     local run = j.state == "RUNNING"
-    s.jobs[#s.jobs + 1] = { run and "●" or "○", run and S.busy or S.dim, j.name, note = run and "running " .. j.used .. ", " .. j.left .. " left" or j.state:lower() .. " (" .. j.why .. ")",
+    s.jobs[#s.jobs + 1] = { U.job_icon(j.state, j.why), run and S.busy or S.dim, j.name, note = run and "running " .. j.used .. ", " .. j.left .. " left" or j.state:lower() .. " (" .. j.why .. ")",
       right = j.cpus .. " CPU · " .. j.mem, job = j.id }
   end
 
   for _, x in ipairs(prs and prs.open or {}) do
     local new = x.created > s.since
     if new then
-      local r = pr_row(ctx, x); r[1], r[2], r[3], r.at, r.right = "+", S.label, "PR #" .. x.number .. " opened: " .. r[3], x.created, C.ago(x.created)
+      local r = pr_row(ctx, x); r[1], r[2], r[3], r.at, r.right = I.new, S.label, "PR #" .. x.number .. " opened: " .. r[3], x.created, C.ago(x.created)
       s.news[#s.news + 1] = r
     end
     if x.draft then s.prs[#s.prs + 1] = pr_row(ctx, x, "draft")
@@ -174,7 +177,7 @@ local function collect(self, p)
   for _, x in ipairs(prs and prs.closed or {}) do
     if x.closed > s.since then
       local r = pr_row(ctx, x)
-      r[1], r[2], r[3], r.tag = x.state == "MERGED" and "✓" or "·", x.state == "MERGED" and S.good or S.dim, "PR #" .. x.number .. (x.state == "MERGED" and " merged: " or " closed: ") .. r[3], nil
+      r[1], r[2], r[3], r.tag = x.state == "MERGED" and I.merged or I.cancel, x.state == "MERGED" and S.good or S.dim, "PR #" .. x.number .. (x.state == "MERGED" and " merged: " or " closed: ") .. r[3], nil
       r.at, r.right = x.closed, C.ago(x.closed)
       s.news[#s.news + 1] = r
     end
@@ -203,7 +206,7 @@ local function lines(self)
     for _, q in ipairs(PROJECTS) do
       local s = collect(self, q)
       local needs = {}
-      if s.held > 0 then needs[#needs + 1] = s.held .. " to approve" end
+      if s.held > 0 then needs[#needs + 1] = I.hold .. " " .. s.held .. " to approve" end
       if s.waiting > 0 then needs[#needs + 1] = s.waiting .. " agent" .. (s.waiting == 1 and "" or "s") .. " waiting" end
       if s.reviews > 0 then needs[#needs + 1] = s.reviews .. " PR" .. (s.reviews == 1 and "" or "s") .. " to review" end
       local working = 0
@@ -233,7 +236,7 @@ local function lines(self)
     local notes = {}
     if (r.changed or 0) > 0 then notes[1] = r.changed .. " changed file" .. (r.changed == 1 and "" or "s") end
     if r.sync and r.sync ~= "" then notes[#notes + 1] = r.sync end
-    git[#git + 1] = { r.err and "⚠" or (r.changed or 0) > 0 and "●" or "·", (r.err or (r.changed or 0) > 0) and S.warn or S.dim, r.name .. "  " .. (r.err or r.branch), note = table.concat(notes, ", "), dir = r.dir }
+    git[#git + 1] = { r.err and "⚠" or (r.changed or 0) > 0 and I.edit or "·", (r.err or (r.changed or 0) > 0) and S.warn or S.dim, r.name .. "  " .. (r.err or r.branch), note = table.concat(notes, ", "), dir = r.dir }
   end
   section("repos", "Git", nil, git, self.data.repos and "No checkout found." or "Loading...")
 
@@ -283,10 +286,10 @@ local function draw_overview(self, body)
   local name_w = 10
   for _, l in ipairs(self.lines) do name_w = math.max(name_w, rex.text.width(l.project.name)) end
   body:list{ items = self.lines, selected = self.cur, selected_style = style{ bg = "#444444" },
-    columns = { { title = " Project", max_width = name_w + 1 }, { title = "Needs you", max_width = math.max(12, body.width - name_w - 34) }, { title = "New", max_width = 14 }, { title = "Running", max_width = 18 } },
+    columns = { { title = " Project", max_width = name_w + 1 }, { title = "Needs you", max_width = math.max(12, body.width - name_w - 37) }, { title = "New", max_width = 17 }, { title = "Running", max_width = 18 } },
     row = function(l)
       return { S.bold(" " .. l.project.name), l.needs ~= "" and (l.urgent and S.danger or S.warn)(l.needs) or S.dim("–"),
-        l.alarms > 0 and S.danger(l.news .. " (" .. l.alarms .. " failed)") or l.news > 0 and tostring(l.news) or S.dim("–"), l.live ~= "" and S.busy(l.live) or S.dim("–") }
+        l.alarms > 0 and S.danger(I.fail .. " " .. l.news .. " (" .. l.alarms .. " failed)") or l.news > 0 and tostring(l.news) or S.dim("–"), l.live ~= "" and S.busy(l.live) or S.dim("–") }
     end }
 end
 
@@ -297,6 +300,7 @@ local HELP = {
   "View", { "a", "all rows, or the first few" }, { "v", "in the overview: show the project here" }, { "r", "refresh now" }, { "Esc", "back to the overview" },
   "Move", { "j/k", "down, up" }, { "PgUp/PgDn", "ten rows" }, { "home/end", "first, last" }, { "q", "close the block" },
 }
+U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "merged", "edit")
 
 local function draw(self, f)
   if self.help then return U.draw_help(self, f, "Project", HELP) end
