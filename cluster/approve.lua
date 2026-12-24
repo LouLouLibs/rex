@@ -95,15 +95,18 @@ local function changed(self, a)
   if C.slurp(d .. "/script") ~= a.script then return "the script changed since you opened it; open it again" end
 end
 
--- corral wants the policy file. The session keeps a copy, so take the project's file that is identical to it.
+-- corral wants a policy file. The project's own may have been edited since the session started, so use the policy
+-- the session was started with: it keeps that as JSON, with every import resolved.
 local DECIDE = [[
 corral=$1 verb=$2 id=$3 state=$4 project=$5 session=$6
-policy=$(find "$project" -maxdepth 4 -path '*/.git' -prune -o -name '*.ncl' -type f -print | while IFS= read -r p; do
-  cmp -s "$p" "$state/etc/microvm-loaded.ncl" && { printf %s "$p"; break; }; done)
-[ -n "$policy" ] || { echo "the policy file changed since this session started; use: corral ls, then b" >&2; exit 1; }
+json=$state/etc/microvm-loaded.json
+[ -r "$json" ] || { echo "the session kept no copy of its policy; use: corral ls, then b" >&2; exit 1; }
 cd "$project" || exit
-if [ -n "$session" ]; then exec "$corral" apptainer --policy "$policy" --session "$session" slurm "$verb" "$id"
-else exec "$corral" apptainer --policy "$policy" slurm "$verb" "$id"; fi
+tmp=$(mktemp -d) || exit
+trap 'rm -rf "$tmp"' EXIT
+printf 'import "%s"\n' "$json" > "$tmp/policy.ncl"
+if [ -n "$session" ]; then "$corral" apptainer --policy "$tmp/policy.ncl" --project "$project" --session "$session" slurm "$verb" "$id"
+else "$corral" apptainer --policy "$tmp/policy.ncl" --project "$project" slurm "$verb" "$id"; fi
 ]]
 
 local loaded
