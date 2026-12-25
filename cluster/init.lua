@@ -82,7 +82,8 @@ local function open(self, label, command, cwd)
     ok, err = rex.call("session.new_split", {
       session_id = sid, anchor_id = self.id, direction = "vertical", side = "after", focus = true,
       layout = { block = { flavor = "com.superlogical.terminal.shell", label = label,
-                           options = { command = command, cwd = cwd } } },
+                           -- corral itself calls nickel, which is not on the Rex server's PATH; a plain shell sets its own
+                           options = { command = command, cwd = cwd, env = command and { PATH = C.PATH, COLORTERM = "truecolor" } or nil } } },
     })
   end
   if ok then C.hand_over(sid, ok) end
