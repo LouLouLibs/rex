@@ -533,8 +533,13 @@ local TABS = {
   agent = { { "screen", "Screen" } },
   pr = { { "text", "Description" }, { "files", "Files" }, { "checks", "Checks" }, { "talk", "Comments" }, { "fix", "To fix" } },
 }
-local function tab_at(self, it) return self.tabs[it.kind] or it.held and 2 or it.way and #TABS.pr or 1 end      -- a held job: what it would run; a pull request in trouble: what is wrong
-local function tab_of(self, it) return TABS[it.kind][tab_at(self, it)][1] end
+local HELD_TABS = { TABS.job[1], TABS.job[2], TABS.job[3], TABS.job[4], { "changed", "Changes" } }      -- since it was submitted
+local function tabs_of(it) return it.held and HELD_TABS or TABS[it.kind] end
+local function tab_at(self, it)                      -- a held job opens on what it would run; a pull request in trouble on what is wrong
+  local n = self.tabs[it.kind]
+  return n and tabs_of(it)[n] and n or it.held and 2 or it.way and #TABS.pr or 1
+end
+local function tab_of(self, it) return tabs_of(it)[tab_at(self, it)][1] end
 local function slot(self, it, tab)
   local k = it.key .. " " .. (it.kind == "pr" and "pr" or tab)
   self.cache[k] = self.cache[k] or {}
@@ -612,10 +617,34 @@ local function with_log(self, it, done)
   end)
 end
 
+-- What job.py finds out about a job corral holds (what changed since it was submitted, earlier runs) or one that failed
+-- (the error in its log). Read for the job on the right side only.
+local function load_around(self, it, force)
+  local argv
+  if it.held and it.slurm then argv = { "held", it.held.dir, ("%d"):format(it.held.since), it.slurm.name }
+  elseif it.failed then
+    local log = it.over.log or ""
+    argv = { "failed", log:match("^(.*)/[^/]*$") or "", it.over.id, log }
+  else return end
+  local s = slot(self, it, "around")
+  if s.busy or not force and s.at and os.time() - s.at < (s.err and 15 or it.held and 60 or 600) then return end
+  s.busy = start(self, "around " .. it.key, { "nice", "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/job.py", unpack(argv) }, function(out, err)
+    local ok, d = pcall(rex.json.decode, out or "")
+    ok = ok and type(d) == "table"
+    s.busy, s.at, s.err = nil, os.time(), not ok and (err or "unreadable answer") or nil
+    if ok then s.d = d end
+    if ok and it.failed and d.exists == true and self.logs[it.job] ~= d.log then      -- a job from a container writes where its script says
+      self.logs[it.job] = d.log
+      slot(self, it, "log").at = nil
+    end
+  end, 90) or nil
+end
+
 -- Read what the right side needs for this item and tab, unless what it has is recent enough.
 local function load_view(self, it, force)
   local tab = tab_of(self, it)
-  if tab == "shells" or tab == "queue" then return end                   -- drawn from what is known already
+  load_around(self, it, force)
+  if tab == "shells" or tab == "queue" or tab == "changed" then return end                   -- drawn from what is known already
   local s, k = slot(self, it, tab)
   local ttl = TTL[it.kind == "pr" and "pr" or tab]
   if s.err then ttl = math.min(ttl, 15) end
@@ -920,11 +949,65 @@ local function runs_text(g)
   return table.concat(parts, ", ")
 end
 
+local function many(n, one, more) return n .. " " .. (n == 1 and one or more or one .. "s") end
+local function str(v) return type(v) == "string" and v or nil end      -- JSON's null is not nil here
+local function obj(v) return type(v) == "table" and v or nil end
+local function mem_text(kb) return gtext(kb / 1048576) end
+
+-- For a held job: did its files change since it was submitted, and what did earlier runs need?
+local function held_facts(self, it, line)
+  local s = slot(self, it, "around")
+  local d = s.d
+  if not d then return line({ s.err and "what changed since it was submitted is not known: " .. clean(s.err) or "checking what changed since it was submitted...", s.err and S.warn or S.dim }) end
+  local files, new, commits = 0, 0, 0
+  for _, r in ipairs(d.repos) do files, new, commits = files + r.n_files, new + r.n_new, commits + #r.commits end
+  local old = s.err and { "  ·  from " .. C.ago(d.at) .. " ago, now: " .. clean(s.err), S.warn } or { "  ·  checked " .. C.ago(d.at) .. " ago", S.faint }
+  if #d.repos == 0 then line({ "what changed since it was submitted is not known: its folder is not a git checkout", S.warn }, old)
+  else
+    line(files + commits > 0 and { (files > 0 and many(files, "file") or many(commits, "new commit")) .. " changed since it was submitted", S.warn } or { "no file in git changed since it was submitted", S.good },
+      { files > 0 and commits > 0 and "  ·  " .. many(commits, "new commit") or "" }, { new > 0 and "  ·  " .. many(new, "new file") or "", S.dim }, old)
+  end
+  local g = obj(d.good) or obj(d.last)
+  if g then
+    line({ "last " .. (obj(d.good) and "good run" or "run (" .. (BAD[g.state] or g.state:lower()) .. ")") .. ": " }, { "took " .. hm(seconds(g.ran)) .. (g.peak > 0 and ", used " .. mem_text(g.peak) or "") },
+      { " with " .. g.cpus .. " CPU, " .. g.asked .. "  ·  this one asks for " .. it.slurm.cpus .. " CPU, " .. it.slurm.mem .. ", " .. hm(seconds(it.slurm.left)), S.dim })
+  else line({ "no earlier run with this name in the last 30 days", S.dim }) end
+end
+
+-- The Changes tab of a held job.
+local function changed_lines(self, it)
+  local out, s = {}, slot(self, it, "around")
+  local d = s.d
+  local function add(...) out[#out + 1] = { ... } end
+  if not d then return { { { s.err and clean(s.err) or "loading...", s.err and S.warn or S.dim } } } end
+  for _, p in ipairs(d.missing) do add({ "⚠ " .. clean(p) .. " is not in a git checkout, so changes there are not known", S.warn }); add() end
+  for _, r in ipairs(d.repos) do
+    add({ clean(r.name), S.label }, { "  on " .. clean(r.branch), S.dim })
+    if not str(r.base) then add({ "no commit from before the job, so lines are not counted", S.dim }) end
+    for _, c in ipairs(r.commits) do add({ "commit  ", S.dim }, { c[1] .. "  " .. clean(c[2]), S.warn }) end
+    if r.n_files == 0 then add({ I.ok .. " ", S.good }, { "no file in git changed" }) end
+    for _, x in ipairs(r.files) do
+      add({ x.gone and "gone   " or os.date("%H:%M", x.at) .. "  ", S.dim }, { clean(x.path) }, { x.plus ~= "" and "  +" .. x.plus or "", S.good }, { x.minus ~= "" and " −" .. x.minus or "", S.bad })
+    end
+    if r.n_files > #r.files then add({ "and " .. r.n_files - #r.files .. " more", S.dim }) end
+    if r.n_new > 0 then
+      add(); add({ "New files, not in git", S.dim })
+      for _, x in ipairs(r.new) do add({ os.date("%H:%M", x.at) .. "  " .. clean(x.path), S.dim }) end
+      if r.n_new > #r.new then add({ "and " .. r.n_new - #r.new .. " more", S.dim }) end
+    end
+    add()
+  end
+  if d.more > 0 then add({ "⚠ the script names " .. many(d.more, "more checkout") .. ", not looked at", S.warn }) end
+  add({ "Submitted " .. os.date("%H:%M", d.since) .. ". Lines are counted against the last commit before that.", S.dim })
+  add({ "Not looked at: data, and other files git ignores.", S.dim })
+  return out
+end
+
 local function facts(self, it, f)                  -- up to three lines under the title; returns how many
   local y = 2
   local function line(...) y = y + 1; put(f, 2, y - 1, { ... }) end
   local j = it.slurm
-  if it.held then line({ "corral held this job: " .. clean(it.held.text), S.danger }) end
+  if it.held then line({ "corral held this job: " .. clean(it.held.text), S.danger }); held_facts(self, it, line) end
   if it.cage then
     local n, sent = #(self.panes and self.panes[it.job or ""] or {}), 0
     for _, x in ipairs(self.items) do if x.by and x.by == it.job then sent = sent + 1 end end
@@ -955,6 +1038,9 @@ local function facts(self, it, f)                  -- up to three lines under th
     local o, g = it.over, it.group
     line({ BAD[o.state] or o.state:lower(), it.st }, { "  ·  ran " .. hm(o.secs) .. "  ·  ended " .. C.ago(o["end"]) .. " ago  ·  exit " .. o.code .. "  ·  job " .. o.id, S.dim })
     if it.name:find("×") then line({ "this is one of several runs: " .. runs_text(g), S.dim }) end
+    local d = it.failed and slot(self, it, "around").d
+    local e = d and obj(d.error)
+    if e and e.found then for i = 1, math.min(2, #e.lines) do line({ clean(e.lines[i]), i == 1 and S.warn or S.dim }) end end
   elseif it.agent then
     local a = it.agent
     line({ WAITS[a.what] or a.what, it.st }, { " for " .. C.ago(a.since) .. (a.tasks > 0 and (", +%d in the background"):format(a.tasks) or "") }, { "  ·  " .. clean(a.app) .. "  ·  session " .. clean(a.where), S.dim })
@@ -1043,7 +1129,7 @@ local function draw_view(self, f)
   local tab = tab_of(self, it)
   local s = slot(self, it, tab)
   x = 2
-  for i, t in ipairs(TABS[it.kind]) do
+  for i, t in ipairs(tabs_of(it)) do
     local open = t[1] == tab
     if open then f:print(x, y + 2, S.key(("━"):rep(width(t[2])))) end
     x = f:print(x, y + 1, (open and S.title or S.dim)(t[2])) + 4
@@ -1135,6 +1221,7 @@ local function draw_view(self, f)
     lines = s.shown
   end
   if tab == "queue" then lines = queue_lines(self) end
+  if tab == "changed" then lines = changed_lines(self, it) end
   if tab == "fix" then lines = fix_lines(self, it, body.width - 3) end
   if tab == "script" and lines then
     local w = body.width - 3
@@ -1178,7 +1265,7 @@ local HELP = {
   { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "a", "also ended corral sessions and their jobs" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
-  { "m", "an agent: answer its question, or send it a message" },
+  { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "q", "close the block" },
 }
 for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
@@ -1226,8 +1313,9 @@ local function draw(self, f)
   if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
-  if it and #TABS[it.kind] > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
+  if it and #tabs_of(it) > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
   for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "next waiting" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
   show_keys(foot, 1, "", unpack(keys))
 end
@@ -1270,6 +1358,7 @@ local function draw_right(view, f)
   local it = current(self)
   local keys = { { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
   show_keys(foot, 1, "", unpack(keys))
 end
@@ -1557,26 +1646,35 @@ local function box_open(self)
   return false
 end
 
-local function message(self, it, before)
+local function message(self, it, before, draft)
   local sid, err = C.attach(self)
   if not sid then self.msg = tostring(err); return end
   if box_open(self) then
     local b = self.state.saying
-    if not (b.block and rex.call("session.focus_block", { session_id = sid, block_id = b.block })) then self.msg = "a message box is already open" end
+    if not (b.block and rex.call("session.focus_block", { session_id = sid, block_id = b.block })) then self.msg = "a message box is already open"
+    elseif draft then self.msg = "finish or close the open message first" end
     return
   end
   local a, v = it.agent, self.view
   local rows = v and v.h or self.full_h or 40
   local x = v and self.list_w and v.w and self.list_w / (self.list_w + v.w) or 0.06
-  local h = math.max(0.2, math.min(0.6, BOX / rows))
+  local box = draft and BOX + 5 or BOX
+  local h = math.max(0.2, math.min(0.6, box / rows))
   local dir = ("/tmp/rex-cluster-%s/say-%s-%d"):format(C.USER, self.id:match("[^:]*$"), os.time())
+  local file
+  if draft then                                      -- in a file: anyone on this machine can read a command line
+    file = dir:gsub("say%-", "draft-", 1)
+    local f = io.open(file, "w")
+    if not f then self.msg = "could not write the draft"; return end
+    f:write(draft); f:close()
+  end
   local about = (WAITS[a.what] or a.what) .. " for " .. C.ago(a.since) .. (it.project and "  ·  " .. it.project or "") .. "  ·  session " .. clean(a.where)
   local made
   made, err = rex.call("session.new_layer", { session_id = sid, bounds = { x + 0.01, 1 - h, 0.98 - x, h }, focus = true,
-    layout = { block = { flavor = "com.superlogical.terminal.shell", label = "message", options = run_in{ "/usr/bin/python3", "-I", SAY, dir, clean(a.name), about, clean(a.text) } } } })
+    layout = { block = { flavor = "com.superlogical.terminal.shell", label = "message", options = run_in{ "/usr/bin/python3", "-I", SAY, dir, clean(a.name), about, clean(a.text), file } } } })
   if not made then self.msg = "could not open the message box: " .. tostring(err); return end
   C.hand_over(sid, made)
-  self.state.saying = { dir = dir, at = os.time(), who = before, block = made.block_ids and made.block_ids[1], rows = rows >= 24 and BOX or 0,
+  self.state.saying = { dir = dir, at = os.time(), who = before, block = made.block_ids and made.block_ids[1], rows = rows >= 24 and box or 0,
     agent = { id = a.id, session_id = a.session_id, app = a.app, name = a.name } }
   self.scroll = 0
 end
@@ -1622,6 +1720,56 @@ local function talk(self, it)
   local fine, no = box_on(vt, it.agent.app or "")
   if not fine then self.msg = (WAITS[it.agent.what] and why or no) .. "; enter goes to its pane"; return end
   message(self, it, who)
+end
+
+-- A failed job, or a pull request with something in the way, goes to an agent as a draft in the message box.
+local function can_hand(it) return it.failed or it.pr and it.way end
+local function draft_of(self, it, boxed)
+  local out = {}
+  if it.pr then
+    local x, a = it.pr, it.alert
+    out[1] = ("Pull request #%d in %s (%s) needs work:"):format(x.number, x.repo, clean(x.title))
+    if a.conflict then out[#out + 1] = "- it conflicts with its base branch" end
+    for _, n in ipairs(a.failed) do out[#out + 1] = "- check failed: " .. clean(n) end
+    for _, t in ipairs(a.threads) do out[#out + 1] = ("- open thread by %s at %s"):format(clean(t.who), clean(t.path) .. (t.line > 0 and ":" .. t.line or "")) end      -- not its text: that may be anyone's
+    out[#out + 1] = "\nPlease fix this, and show me before you push."
+    return table.concat(out, "\n")
+  end
+  local o, d = it.over, slot(self, it, "around").d or {}
+  local r, e = obj(d.run), obj(d.error)
+  local how = o.state == "TIMEOUT" and "hit its time limit" .. (r and " of " .. hm(seconds(r.limit)) or "") or o.state == "OUT_OF_MEMORY" and "ran out of memory after " .. hm(o.secs)
+    or o.state == "FAILED" and "failed after " .. hm(o.secs) .. " with exit code " .. o.code:gsub(":0$", "") or (BAD[o.state] or o.state:lower()) .. " after " .. hm(o.secs)
+  out[1] = ("Job %s (%s) %s."):format(o.id, clean(it.group.name), how)
+  if r and o.state == "OUT_OF_MEMORY" then out[#out + 1] = "It asked for " .. r.asked .. (r.peak > 0 and "; the most Slurm saw it use was " .. mem_text(r.peak) or "") .. "." end
+  if e and e.found then for i, l in ipairs(e.lines) do out[#out + 1] = (i == 1 and "Error: " or "  ") .. clean(l):gsub("^[Ee][Rr][Rr][Oo][Rr]: ", "") end end
+  if d.exists == true then out[#out + 1] = "Log: " .. clean(boxed and str(d.inside) or d.log) end
+  out[#out + 1] = "\nPlease find the cause and tell me the fix before you submit it again."
+  return table.concat(out, "\n")
+end
+local function hand(self, it, to, boxed)
+  local vt, who = screen_of(self, to.agent)
+  if not vt then self.msg = "cannot write to " .. clean(to.agent.name) .. ": " .. who; return end
+  if question_on(vt, to.agent.app or "") then self.msg = clean(to.agent.name) .. " is asking something; answer that first"; return end
+  local fine, no = box_on(vt, to.agent.app or "")
+  if not fine then self.msg = clean(to.agent.name) .. ": " .. no; return end
+  message(self, to, who, draft_of(self, it, boxed))
+end
+local function hand_over(self, it)
+  local d = slot(self, it, "around")
+  if it.failed and not d.d and not d.err then load_around(self, it); self.msg = "still reading its log; press m again in a moment"; return end
+  local boxed, m = {}, { key = it.key, cur = 1, title = "Hand this to" }      -- boxed: agents in a container
+  for _, l in pairs(self.panes or {}) do for _, b in ipairs(l) do boxed["agent " .. b.id] = true end end
+  local have = {}
+  local function add(x, more)
+    if not x or have[x.key] or x.agent.id == self.id then return end
+    have[x.key] = true
+    m[#m + 1] = { x.name, more .. (STATE[x.agent.what] or x.agent.what), function(it) hand(self, it, x, boxed[x.key]) end }
+  end
+  local job = d.d and str(d.d.session_job) or it.by
+  for _, b in ipairs(self.panes and self.panes[job or ""] or {}) do add(self.by_key["agent " .. b.id], "in the session that sent it  ·  ") end
+  if it.project then for _, x in ipairs(self.items) do if x.agent and x.project == it.project then add(x, "") end end end
+  if #m == 0 then self.msg = "no agent is open for " .. (it.project or "this"); return end
+  self.menu, self.single = m, true
 end
 
 -- enter: straight there when there is one thing to do, otherwise a choice on the right side: { label, more, what to do }
@@ -1813,7 +1961,7 @@ local function key(self, ev)
     if t == "log" or t == "screen" then down = not down end
     self.scroll = math.max(0, self.scroll + (down and 1 or -1) * (#k == 1 and 3 or half * 2))
   elseif (k == "h" or k == "left" or k == "l" or k == "right") and it then
-    local n = #TABS[it.kind]
+    local n = #tabs_of(it)
     self.tabs[it.kind] = (tab_at(self, it) - 1 + ((k == "l" or k == "right") and 1 or -1)) % n + 1
     self.scroll = 0
   elseif k:match("^[1-9]$") then
@@ -1846,7 +1994,7 @@ local function key(self, ev)
   elseif k == "t" and it and it.pr then tuicr(self, it)
   elseif k == "s" and it and it.cage then new_shell(self, it)
   elseif k == "m" and it then
-    if it.agent then talk(self, it) else self.msg = "only agents take messages" end
+    if it.agent then talk(self, it) elseif can_hand(it) then hand_over(self, it) else self.msg = "m writes to an agent: from an agent, a failed job, or a pull request with a problem" end
   elseif k == "S" and it then
     local dir
     for _, p in ipairs(PROJECTS) do if p.name == it.project then dir = p.paths[1] end end

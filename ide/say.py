@@ -1,4 +1,4 @@
-# The box for a message to an agent, in a floating pane: say.py DIR NAME ABOUT STATUS
+# The box for a message to an agent, in a floating pane: say.py DIR NAME ABOUT STATUS [DRAFT]
 # (a program and not a Lua block, because Rex gives pastes only to terminals).
 #
 # It never types into the agent itself. Enter leaves the text in DIR/send; init.lua takes it (renames it), checks the
@@ -8,6 +8,7 @@ import codecs, os, re, select, shutil, signal, sys, termios, time, tty, unicoded
 DIR, NAME, ABOUT, STATUS = sys.argv[1:5]
 WAIT = 15                                            # seconds for init.lua to take the text
 text, pos, note, sure = [], 0, None, False
+draft = []                                           # what the box starts with; esc need not ask before dropping that
 
 
 def wide(c):
@@ -156,7 +157,7 @@ def key(k):
     elif k == "newline":
         insert("\n")
     elif k == "esc":
-        if text and not was_sure:
+        if text and text != draft and not was_sure:
             sure, note = True, "esc again throws this text away"
             return False
         return True
@@ -284,6 +285,11 @@ for s in (signal.SIGHUP, signal.SIGTERM):
     signal.signal(s, stop)
 os.umask(0o077)
 os.makedirs(DIR)
+if len(sys.argv) > 5:
+    with open(sys.argv[5], encoding="utf-8", errors="replace") as f:
+        insert(f.read())
+    os.remove(sys.argv[5])
+    draft = list(text)
 old = termios.tcgetattr(0)
 try:
     tty.setraw(0)
