@@ -33,19 +33,21 @@ local TTL = { screen = 2, log = 3, details = 30, inside = 60, script = 3600, pr 
 
 -- ------------------------------------------------------------------ styles
 local style = rex.tui.style
+-- Red needs you, amber failed or runs low, blue runs, green went well; orange and light blue are titles and headings.
+local HEX = { text = "#e4e4e4", dim = "#767676", faint = "#5f5f5f", key = "#ffaf5f", busy = "#5fafff", warn = "#ffaf00", danger = "#ff5f5f", good = "#87d787" }
 local S = {
-  dim = style{ fg = "#767676" }, faint = style{ fg = "#4e4e4e" }, label = style{ bold = true, fg = "#87d7ff" }, title = style{ bold = true, fg = "#ffaf5f" },
-  warn = style{ fg = "#ffaf00" }, danger = style{ bold = true, fg = "#ff5f5f" }, good = style{ fg = "#87d787" }, busy = style{ fg = "#5fafff" },
-  plain = style{}, bold = style{ bold = true }, bad = style{ fg = "#ff5f5f" },
+  dim = style{ fg = "#767676" }, faint = style{ fg = HEX.faint }, label = style{ bold = true, fg = "#87d7ff" }, title = style{ bold = true, fg = HEX.key },
+  key = style{ bold = true, fg = HEX.key }, warn = style{ fg = HEX.warn }, danger = style{ bold = true, fg = HEX.danger }, good = style{ fg = HEX.good }, busy = style{ fg = HEX.busy },
+  plain = style{}, bold = style{ bold = true }, bad = style{ fg = HEX.warn },
 }
-local BAR, SEL = "#303030", "#3a3a3a"
+local HEX_OF = { [S.dim] = HEX.dim, [S.busy] = HEX.busy, [S.warn] = HEX.warn, [S.bad] = HEX.warn, [S.danger] = HEX.danger, [S.good] = HEX.good }
+local BAR, SEL, URGENT = "#262626", "#3a3a3a", "#3a1a1a"
 local cache_style = {}
 local function on(bg, fg, bold)                      -- a style with a background, made once
   local k = bg .. (fg or "") .. (bold and "b" or "")
   cache_style[k] = cache_style[k] or style{ bg = bg ~= "" and bg or nil, fg = fg, bold = bold or nil }
   return cache_style[k]
 end
-local HEX = { dim = "#8a8a8a", danger = "#ff5f5f", warn = "#ffaf00", good = "#87d787", busy = "#5fafff", label = "#87d7ff", title = "#ffaf5f", bad = "#ff5f5f" }
 
 -- ------------------------------------------------------------------ text
 local width = rex.text.width
@@ -333,8 +335,16 @@ end
 
 -- ------------------------------------------------------------------ the list
 local WAITS = { permission = "asks for approval", question = "asks a question", auth = "needs a login", blocked = "waits for you" }
+local ALERT = { permission = "🙋", blocked = "🙋", auth = "🔑", question = "💬", held = "🙋", failed = "💥", low = "🧨", fix = "🚧" }      -- only for what wants attention; not 🔔 ⏳ ⏰: some fonts draw those themselves, small and gray
+local QUIET = { permission = "!", blocked = "!", auth = "⚷", question = "?", held = "!", failed = "✗", low = "◷", fix = "↯" }      -- the same as small symbols; e switches
+local QUIET_BAR = { ["Needs you"] = "!", Slurm = "≡", Priority = "◆", Corral = "▣", Agents = "◉", ["Pull requests"] = "⋈", ["Rex job"] = "⌂" }
+-- What color a small symbol has: strong ones, so that a glance finds them. Names and times keep their quiet colors.
+local VIVID = { ["!"] = "#ff3b3b", ["?"] = "#ff5fff", ["⚷"] = "#ffd700", ["↯"] = "#ff5faf", ["✗"] = "#ff8700", ["◷"] = "#ffaf00", ["●"] = "#00afff", ["✓"] = "#5fff00", ["+"] = "#00ffd7", ["✎"] = "#af87ff" }
+local VIVID_BAR = { ["Needs you"] = "#ff3b3b", Slurm = "#00afff", Priority = "#ffd700", Corral = "#ff8700", Agents = "#5fff00", ["Pull requests"] = "#ff5fff", ["Rex job"] = "#00ffd7" }
+local SOON = 3600                                    -- seconds left from which a job or corral session is about to end
+local STATE = { permission = "approval", question = "question", auth = "login", blocked = "waiting" }      -- in the list, in one word
 local BAD = { OUT_OF_MEMORY = "out of memory", TIMEOUT = "time limit", FAILED = "failed", NODE_FAIL = "node failed", BOOT_FAIL = "node failed", PREEMPTED = "preempted", DEADLINE = "deadline" }
-local KINDS = { { "job", "SLURM JOBS" }, { "cage", "CORRAL" }, { "agent", "AGENTS" }, { "pr", "PULL REQUESTS" } }
+local KINDS = { { "job", "Slurm jobs" }, { "cage", "Corral" }, { "agent", "Agents" }, { "pr", "Pull requests" } }
 local WORD = { job = "job", cage = "corral", agent = "agent", pr = "PR" }
 
 -- Everything as items: { kind, key, icon, st, name, right, project, need = why it needs you, rank, and its own data }
@@ -414,7 +424,7 @@ local function rebuild(self)
       if not by_job[e.id] and (not was_cage or self.old) then
         local alarm = n > 0 and not fixed and not was_cage
         local runs = g.ok + g.cancelled + n
-        by_job[e.id] = add{ kind = "job", key = "job " .. e.id, icon = U.job_icon(e.state), st = alarm and S.danger or n > 0 and S.warn or g.ok > 0 and S.good or S.dim,
+        by_job[e.id] = add{ kind = "job", key = "job " .. e.id, icon = U.job_icon(e.state), st = n > 0 and S.warn or g.ok > 0 and S.good or S.dim,
           name = g.name .. (runs > 1 and " ×" .. runs or ""), right = (alarm and (BAD[e.state] or e.state:lower()) .. " " or "") .. C.ago(e["end"]), rank = alarm and 1 or 4, at = e["end"], project = name, failed = alarm, over = e, group = g, job = e.id, runs = cage_of[e.id], ran_cage = was_cage and true }
       end
     end
@@ -422,7 +432,7 @@ local function rebuild(self)
   for _, a in ipairs(self.agents or {}) do
     local wait, working = WAITS[a.what], a.what == "working"
     add{ kind = "agent", key = "agent " .. a.id, icon = wait and (a.what == "question" and I.ask or a.what == "auth" and I.key or I.hold) or working and I.run or a.what == "error" and I.fail or a.what == "done" and I.ok or I.idle,
-      st = wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), project = project_session(a.where), agent = a, at = a.since,
+      st = wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), state = STATE[a.what] or a.what, project = project_session(a.where), agent = a, at = a.since,
       rank = wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and clean(a.name) .. " " .. wait .. (a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
   end
   for name, p in pairs(self.prs or {}) do
@@ -434,9 +444,17 @@ local function rebuild(self)
       local alarm = way and not x.draft              -- a draft shows what is wrong, but does not ask for you
       add{ kind = "pr", key = "pr " .. x.url, alert = alert, way = way, need = alarm and "#" .. x.number .. " " .. clean(x.title) .. ": " .. way or nil, need_at = alarm and x.updated or nil,
         icon = alarm and I.fail or x.draft and I.edit or x.review == "APPROVED" and I.ok or bad and I.fail or review and I.new or I.idle,
-        st = alarm and S.danger or way and S.warn or x.draft and S.dim or x.review == "APPROVED" and S.good or bad and S.bad or review and S.label or S.dim,
+        st = alarm and S.danger or way and S.warn or x.draft and S.dim or x.review == "APPROVED" and S.good or bad and S.bad or review and S.busy or S.dim,
         name = "#" .. x.number .. " " .. clean(x.title), right = C.ago(x.updated), rank = alarm and 0 or review and 1 or x.draft and 4 or 2, at = x.updated, project = name, pr = x, review = review }
     end
+  end
+
+  local A = not self.state.emojis and QUIET or ALERT
+  for _, it in ipairs(items) do
+    local j = it.slurm
+    local left = (it.runs or it.kind == "cage" or j) and j and j.state == "RUNNING" and seconds(j.left) or 0
+    it.soon = left > 0 and left < SOON
+    it.emoji = it.held and A.held or it.need and (it.agent and A[it.agent.what] or A.fix) or (it.failed or it.agent and it.agent.what == "error") and A.failed or it.soon and A.low or nil
   end
 
   local order = {}
@@ -454,12 +472,12 @@ local function rebuild(self)
   local want = self.filter:lower()
   local groups, seen = {}, {}
   local function group(id, title) if not seen[id] then seen[id] = { title = title, items = {} }; groups[#groups + 1] = seen[id] end return seen[id] end
-  if self.by_project then for _, p in ipairs(PROJECTS) do group(p.name, p.name:upper()) end; group("", "OTHER")
+  if self.by_project then for _, p in ipairs(PROJECTS) do group(p.name, p.name) end; group("", "Other")
   else for _, k in ipairs(KINDS) do group(k[1], k[2]) end end
   for _, it in ipairs(items) do
     local text = (it.name .. " " .. (it.project or "") .. " " .. WORD[it.kind] .. " " .. (it.job or "")):lower()
     if (not self.only or it.project == self.only) and (want == "" or text:find(want, 1, true)) then
-      local g = group(self.by_project and (it.project or "") or it.kind, "OTHER")
+      local g = group(self.by_project and (it.project or "") or it.kind, "Other")
       g.items[#g.items + 1] = it
     end
   end
@@ -663,11 +681,10 @@ local function load_view(self, it, force)
       if over then
         local f, i = {}, 0
         for v in ((out:match("[^\n]+") or "") .. "|"):gmatch("([^|]*)|") do f[#f + 1] = v end
-        for name in ("Job,Name,State,Exit code,Partition,CPUs,Memory asked,Ran for,Time limit,Submitted,Started,Ended,Node,Folder"):gmatch("[^,]+") do i = i + 1; pair(name, f[i]) end
+        for name in ("-,-,-,-,Partition,CPUs,Memory asked,-,Time limit,Submitted,Started,Ended,Node,Folder"):gmatch("[^,]+") do i = i + 1; if name ~= "-" then pair(name, f[i]) end end      -- the others are above the tabs
       else
-        for _, f in ipairs{ { "Name", "JobName" }, { "State", "JobState" }, { "Why", "Reason" }, { "Node", "NodeList" }, { "Partition" }, { "Account" }, { "CPUs", "NumCPUs" }, { "Memory", "MinMemoryNode" }, { "Memory/CPU", "MinMemoryCPU" },
-          {}, { "Submitted", "SubmitTime" }, { "Started", "StartTime" }, { "Ends", "EndTime" }, { "Time limit", "TimeLimit" }, { "Waits for", "Dependency" }, {},
-          { "Command" }, { "Folder", "WorkDir" }, { "Log", "StdOut" }, { "Comment" } } do
+        for _, f in ipairs{ { "Submitted", "SubmitTime" }, { "Started", "StartTime" }, { "Ends", "EndTime" }, { "Time limit", "TimeLimit" }, { "Waits for", "Dependency" }, {},
+          { "Account" }, { "Memory/CPU", "MinMemoryCPU" }, { "Command" }, { "Folder", "WorkDir" }, { "Log", "StdOut" }, { "Comment" } } do
           if not f[1] then lines[#lines + 1] = {}
           else
             local key = f[2] or f[1]
@@ -725,7 +742,7 @@ local function pr_lines(d, tab, w)
     for _, c in ipairs(d.statusCheckRollup or {}) do
       local r = (c.conclusion and c.conclusion ~= "" and c.conclusion or c.state or c.status or "?"):upper()
       local good, bad = r == "SUCCESS", r == "FAILURE" or r == "ERROR" or r == "TIMED_OUT" or r == "CANCELLED"
-      add({ good and I.ok or bad and I.fail or r:match("SKIP") and I.idle or I.queue, good and S.good or bad and S.danger or S.dim }, { " " .. clean(c.name or c.context) }, { "  " .. r:lower():gsub("_", " "), S.dim })
+      add({ good and I.ok or bad and I.fail or r:match("SKIP") and I.idle or I.queue, bad and S.warn or S.dim }, { " " .. clean(c.name or c.context) }, { "  " .. r:lower():gsub("_", " "), S.dim })
     end
     if #out == 0 then add{ "no checks", S.dim } end
   else
@@ -745,14 +762,25 @@ end
 
 -- ------------------------------------------------------------------ drawing
 local pane_name
-local function gauge(f, x, y, label, frac, text, st)
-  local n = math.max(8, math.min(24, f.width - x - width(text) - #label - 4))
+local function gauge(f, x, y, label, frac, main, more, st)
+  local n = math.max(8, math.min(24, f.width - x - width(main) - width(more) - #label - 6))
   frac = math.max(0, math.min(1, frac))
-  local full = math.floor(frac * n + 0.5)
+  local full = math.floor(frac * n)
+  local half = full < n and (frac * n - full >= 0.5 or full == 0 and frac > 0)      -- anything above nothing shows
   x = f:print(x, y, S.dim(label .. " "))
-  x = f:print(x, y, st(("━"):rep(full)))
-  x = f:print(x, y, S.faint(("━"):rep(n - full)))
-  f:print(x + 1, y, S.dim(fit(text, f.width - x - 1)))
+  x = f:print(x, y, st(("━"):rep(full) .. (half and "╸" or "")))
+  x = f:print(x, y, S.faint(("─"):rep(n - full - (half and 1 or 0))))
+  x = math.max(f:print(x + 2, y, S.bold(fit(main, f.width - x - 2))), x + 14)
+  if f.width - x > 6 then f:print(x, y, S.dim(fit(more, f.width - x - 1))) end
+end
+
+local HEAVY = { ["✓"] = "✔", ["✗"] = "✘", ["+"] = "✚" }      -- bold shapes, where there are any
+local function draw_icon(f, x, y, it, bg)              -- the small symbol of an item, or its emoji; returns where it ends
+  local icon = it.emoji or it.icon
+  if it.emoji and not VIVID[icon] then return f:print(x, y, on(bg or "")(icon)) end
+  local color = VIVID[icon]
+  if not it.emoji and (it.st == S.dim and icon ~= I.edit or it.st == S.warn) then color = nil end      -- idle, or went well only at the second try
+  return f:print(x, y, on(bg or "", color or HEX_OF[it.st] or HEX.text, true)(HEAVY[icon] or icon))
 end
 
 -- The bar: what needs you, then what runs, then the job everything lives in. Always there.
@@ -788,13 +816,13 @@ local function draw_bar(self, f)
   local idle, left, m = agents.all - agents.working, host and seconds(host.left), self.host_mem
   -- { emoji, name, the one thing to know, its color, more }
   local tiles = {
-    { "🔔", "Needs you", need > 0 and need .. " waiting" or "nothing", need > 0 and "danger" or "good", fails > 0 and fails .. " job" .. (fails == 1 and "" or "s") .. " failed" or "", fails > 0 and "warn" },
+    { "🙋", "Needs you", need > 0 and need .. " waiting" or "nothing", need > 0 and "danger" or "dim", fails > 0 and fails .. " job" .. (fails == 1 and "" or "s") .. " failed" or "", fails > 0 and "warn" },
     { "🚀", "Slurm", run .. " running", run > 0 and "busy" or "dim", (wait > 0 and wait .. " queued · " or "") .. (run > 0 and ("%d CPU · %s"):format(cpus, gtext(mem)) or "") },
     { "📦", "Corral", cages .. " open", cages > 0 and "busy" or "dim", soonest and "next ends in " .. hm(soonest) or "", soonest and soonest < 3600 and "warn" },
     { "🤖", "Agents", agents.working .. " working", agents.working > 0 and "busy" or "dim", idle .. " not working" },
-    { "🔀", "Pull requests", fix > 0 and fix .. " to fix" or reviews .. " to review", fix > 0 and "danger" or reviews > 0 and "warn" or "good", (fix > 0 and reviews .. " to review · " or "") .. prs .. " open" },
+    { "🔀", "Pull requests", fix > 0 and fix .. " to fix" or reviews .. " to review", fix > 0 and "danger" or reviews > 0 and "busy" or "dim", (fix > 0 and reviews .. " to review · " or "") .. prs .. " open" },
   }
-  if host then tiles[#tiles + 1] = { "💻", "Rex job", hm(left) .. " left", left < 86400 and "danger" or left < 3 * 86400 and "warn" or "good", m and ("memory %.0f%%"):format(m * 100) or "", m and m > 0.85 and "danger" or m and m > 0.7 and "warn" } end
+  if host then tiles[#tiles + 1] = { "💻", "Rex job", hm(left) .. " left", left < 3 * 86400 and "warn" or "good", m and ("memory %.0f%%"):format(m * 100) or "", m and m > 0.7 and "warn" } end
 
   for i, known in pairs{ [2] = self.jobs or false, [3] = self.cages or false, [4] = self.agents or false, [5] = self.prs or #PROJECTS == 0 } do
     if not known then tiles[i][3], tiles[i][4], tiles[i][5], tiles[i][6] = "…", "dim", "", nil end      -- not 0: not known yet
@@ -803,40 +831,41 @@ local function draw_bar(self, f)
   local q = self.prio
   if q and q.share then table.insert(tiles, 3, { "🏅", "Priority", q.rank and ("#%d of %d"):format(q.rank, q.users) or "?", share_color(q.share), ("fairshare %.3f"):format(q.share) }) end
 
+  -- Each tile has a fixed place for this width of the pane: a number that gets longer moves nothing.
+  local SLOT = { ["Needs you"] = 15, Slurm = 27, Priority = 18, Corral = 20, Agents = 17, ["Pull requests"] = 24, ["Rex job"] = 14 }
+  local function color(c) return c and HEX[c] or HEX.text end
   for y = 1, f.height do f:print(1, y, on(BAR)((" "):rep(f.width))) end
+  if not self.state.emojis then for _, t in ipairs(tiles) do t[1] = QUIET_BAR[t[2]] or "·" end end
   local tall = f.height - (self.note_line and 1 or 0) >= 3
-  local ws, total, room = {}, 0, f.width - #clock - 5
-  local function tile_width(t) return tall and math.max(width(t[1]) + 1 + #t[2], width(t[3]) + 3, width(t[5]) + 3) or width(t[1]) + 1 + width(t[3]) end
-  if q and q.share then                                -- too narrow for all: this one goes first, it is in the Queue tab too
-    local all = 3 * (#tiles - 1)
-    for _, t in ipairs(tiles) do all = all + tile_width(t) end
-    if all > room then table.remove(tiles, 3) end
-  end
-  for i, t in ipairs(tiles) do
-    local w = tile_width(t)
-    if total + w + 3 * (i - 1) > room then break end
-    ws[i], total = w, total + w
-  end
-  local gap = math.max(3, math.min(8, math.floor((room - total) / math.max(1, #ws - 1))))
+  local room = f.width - #clock - 5
+  local function tile_width(t) return tall and SLOT[t[2]] or width(t[1]) + 1 + width(t[3]) end
+  local function total() local n = 2 * (#tiles - 1); for _, t in ipairs(tiles) do n = n + tile_width(t) end return n end
+  if q and q.share and total() > room then table.remove(tiles, 3) end      -- this one goes first, it is in the Queue tab too
+  while #tiles > 1 and total() > room do table.remove(tiles) end
+  local gap = 2 + math.max(0, math.min(8, math.floor((room - total()) / math.max(1, #tiles - 1))))
   local x = 3
-  for i, w in ipairs(ws) do
-    local t = tiles[i]
-    local at = f:print(x, 1, on(BAR)(t[1])) + 1
+  for _, t in ipairs(tiles) do
+    local w = tile_width(t)
+    f:print(x, 1, on(BAR, not self.state.emojis and VIVID_BAR[t[2]] or nil, true)(t[1]))
+    local at = x + (not self.state.emojis and 2 or 3)
     if tall then
-      f:print(at, 1, on(BAR, "#9e9e9e")(t[2]))
-      f:print(at, 2, on(BAR, HEX[t[4]], true)(t[3]))
-      f:print(at, 3, on(BAR, t[6] and HEX[t[6]] or "#bcbcbc")(t[5]))
-    else f:print(at, 1, on(BAR, HEX[t[4]], true)(t[3])) end
+      f:print(at, 1, on(BAR, HEX.dim)(t[2]))
+      f:print(at, 2, on(BAR, color(t[4]), true)(fit(t[3], w + gap - 4)))
+      f:print(at, 3, on(BAR, t[6] and HEX[t[6]] or nil)(fit(t[5], w + gap - 4)))
+    else f:print(at, 1, on(BAR, color(t[4]), true)(t[3])) end
     x = x + w + gap
   end
-  f:print(f.width - #clock, 1, on(BAR, late and HEX.warn or "#bcbcbc")(clock))
+  f:print(f.width - #clock, 1, on(BAR, late and HEX.warn or nil)(clock))
 
   -- a last line only when there is something to say
   if self.note_line then
     local y = f.height
     if first then
-      local x2 = f:print(3, y, on(BAR, HEX.title, true)("n "))
-      f:print(x2 + 1, y, on(BAR, "#e4e4e4")(fit(first.need .. (need > 1 and ("   (+%d more)"):format(need - 1) or ""), f.width - x2 - 2)))
+      f:print(1, y, on(URGENT)((" "):rep(f.width)))
+      f:print(1, y, on(URGENT, HEX.danger)("▌"))
+      local x2 = f:print(3, y, on(HEX.danger, "#101214", true)(" n ")) + 1
+      if first.emoji then x2 = draw_icon(f, x2, y, first, URGENT) + 1 end
+      f:print(x2, y, on(URGENT)(fit(first.need .. (need > 1 and ("   (+%d more)"):format(need - 1) or ""), f.width - x2 - 2)))
     else
       local bad = {}
       for k, e in pairs(self.errs) do bad[#bad + 1] = k .. ": " .. e end
@@ -850,7 +879,7 @@ local function draw_list(self, f)
   local head
   if self.typing or self.filter ~= "" or self.only then
     head, f = f:cut_top(1)
-    head:print(2, 1, S.title(fit((self.only and self.only .. "  " or "") .. ((self.typing or self.filter ~= "") and "/" .. self.filter .. (self.typing and "▏" or "") or ""), head.width - 2)))
+    head:print(2, 1, S.key(fit((self.only and self.only .. "  " or "") .. ((self.typing or self.filter ~= "") and "/" .. self.filter .. (self.typing and "▏" or "") or ""), head.width - 2)))
   end
   local h, n = f.height, #self.rows
   local top = self.top or 0
@@ -861,20 +890,23 @@ local function draw_list(self, f)
     local r = self.rows[self.top + y]
     if r.head then
       local x = f:print(2, y, S.label(fit(r.head, f.width - 6)))
-      f:print(x + 1, y, r.err and S.warn("⚠") or S.dim(tostring(r.n)))
+      f:print(x + 2, y, r.err and S.warn("⚠") or S.dim(tostring(r.n)))
     elseif r.note then f:print(4, y, S.dim(r.note))
     elseif r.it then
       local it, sel = r.it, self.top + y == self.cur
       local bg = sel and SEL or nil
-      if sel then f:print(1, y, on(SEL)((" "):rep(f.width))); f:print(1, y, on(SEL, HEX.title, true)("▌")) end
+      if sel then f:print(1, y, on(SEL)((" "):rep(f.width))); f:print(1, y, on(SEL, HEX.key, true)("▌")) end
       local x = 3
-      if it.icon ~= " " then f:print(x, y, it.st(it.icon)) end
+      if it.emoji or it.icon ~= " " then draw_icon(f, it.emoji and self.state.emojis and 2 or x, y, it, bg) end
       x = 5
       if self.by_project then x = f:print(x, y, (bg and on(bg, HEX.dim) or S.dim)(("%-6s "):format(WORD[it.kind]))) end
-      local right = fit(it.right or "", math.floor(f.width / 3))
-      local room = f.width - x - width(right) - 1
-      f:print(x, y, bg and on(bg, nil, true)(fit(it.name, room)) or (it.need or it.failed) and S.danger(fit(it.name, room)) or it.rank >= 4 and S.dim(fit(it.name, room)) or S.plain(fit(it.name, room)))
-      f:print(f.width - width(right), y, (bg and on(bg, HEX.dim) or S.dim)(right))
+      local right = fit(it.right or "", math.floor(f.width * 0.4))
+      local state = it.state and f.width >= 50 and it.state
+      local room = f.width - x - (state and 18 or width(right) + 1)
+      local name = fit(it.name, room)
+      f:print(x, y, sel and on(SEL, it.need and HEX.danger or "#ffffff", true)(name) or it.need and S.danger(name) or it.rank >= 4 and not it.failed and S.dim(name) or S.plain(name))
+      if state then f:print(f.width - 17, y, on(bg or "", it.need and HEX.danger or not sel and HEX.dim or nil)(fit(state, 10))) end
+      f:print(f.width - width(right), y, (it.soon and on(bg or "", HEX.warn, true) or bg and on(bg) or S.dim)(right))
     end
   end
 end
@@ -912,12 +944,12 @@ local function facts(self, it, f)                  -- up to three lines under th
     end
     if j.state == "RUNNING" then
       local used, left = seconds(j.used), seconds(j.left)
-      if left > 0 then gauge(f, 2, y, "time  ", used / (used + left), hm(used) .. " of " .. hm(used + left), left < 1800 and S.danger or left < (used + left) * 0.1 and S.warn or S.busy); y = y + 1 end
+      if left > 0 then gauge(f, 2, y, "time  ", used / (used + left), hm(left) .. " left", hm(used) .. " of " .. hm(used + left), left < 1800 and S.warn or left < (used + left) * 0.1 and S.warn or S.busy); y = y + 1 end
       local peak, ask = self.peak[j.id], gb(j.mem)
       if j.id == HOST_JOB and self.host_mem then
         local m = self.host_mem
-        gauge(f, 2, y, "memory", m, ("%.0f%% now"):format(m * 100), m > 0.85 and S.danger or m > 0.7 and S.warn or S.good); y = y + 1
-      elseif peak and ask > 0 then gauge(f, 2, y, "memory", peak / ask, "peak " .. gtext(peak) .. " of " .. gtext(ask), peak / ask > 0.9 and S.danger or peak / ask > 0.75 and S.warn or S.good); y = y + 1 end
+        gauge(f, 2, y, "memory", m, ("%.0f%% now"):format(m * 100), "", m > 0.7 and S.warn or S.busy); y = y + 1
+      elseif peak and ask > 0 then gauge(f, 2, y, "memory", peak / ask, "peak " .. gtext(peak), "of " .. gtext(ask), peak / ask > 0.75 and S.warn or S.busy); y = y + 1 end
     end
   elseif it.over then
     local o, g = it.over, it.group
@@ -930,8 +962,8 @@ local function facts(self, it, f)                  -- up to three lines under th
   elseif it.pr then
     local x, d = it.pr, (slot(self, it, "text")).pr
     local rv = x.draft and "draft" or ({ APPROVED = "approved, not merged", CHANGES_REQUESTED = "changes requested", REVIEW_REQUIRED = "needs a review" })[x.review] or "open"
-    local ck = ({ SUCCESS = { "checks passed", S.good }, FAILURE = { "checks failed", S.danger }, ERROR = { "checks failed", S.danger }, PENDING = { "checks running", S.dim } })[x.checks] or { "no checks", S.dim }
-    line({ rv, it.st }, { "  ·  " }, ck, { d and d.mergeable == "CONFLICTING" and "  ·  conflicts" or "", S.danger }, { "  ·  " .. x.repo, S.dim })
+    local ck = ({ SUCCESS = { "checks passed", S.good }, FAILURE = { "checks failed", S.warn }, ERROR = { "checks failed", S.warn }, PENDING = { "checks running", S.dim } })[x.checks] or { "no checks", S.dim }
+    line({ rv, it.st }, { "  ·  " }, ck, { d and d.mergeable == "CONFLICTING" and "  ·  conflicts" or "", S.warn }, { "  ·  " .. x.repo, S.dim })
     if it.way then line({ it.way, x.draft and S.warn or S.danger }) end
     line({ x.branch, S.dim }, { d and ("  +%d"):format(d.additions or 0) or "", S.good }, { d and (" −%d"):format(d.deletions or 0) or "", S.bad }, { d and " in " .. (d.changedFiles or 0) .. " files" or "", S.dim })
   end
@@ -1002,7 +1034,9 @@ local function draw_view(self, f)
   if not it then f:print(2, 1, S.dim("Nothing selected.")); return end
   local what = { job = "job", cage = "corral session", agent = "agent", pr = "pull request" }
   local tail = what[it.kind] .. (it.project and "  ·  " .. it.project or "")
-  local x = f:print(2, 1, S.title(fit(it.name, f.width - width(tail) - 4)))
+  f:print(1, 1, S.key("▌"))
+  local x = it.emoji and draw_icon(f, 3, 1, it) + 1 or 2
+  x = f:print(x, 1, S.title(fit(it.name, f.width - width(tail) - x - 2)))
   f:print(x + 2, 1, S.dim(tail))
   local y = facts(self, it, f)
 
@@ -1011,14 +1045,15 @@ local function draw_view(self, f)
   x = 2
   for i, t in ipairs(TABS[it.kind]) do
     local open = t[1] == tab
-    x = f:print(x, y + 1, open and on(SEL, HEX.title, true)(" " .. t[2] .. " ") or S.dim(" " .. t[2] .. " ")) + 1
+    if open then f:print(x, y + 2, S.key(("━"):rep(width(t[2])))) end
+    x = f:print(x, y + 1, (open and S.title or S.dim)(t[2])) + 4
   end
   if s.path then f:print(x + 1, y + 1, S.faint(fit(s.path:match("[^/]*$"), f.width - x - 1))) end
 
   -- what belongs with it, at the bottom, each with a digit to go there
   local rel = related(self, it)
   self.links = {}
-  local _, body = f:cut_top(y + 1)
+  local _, body = f:cut_top(y + (f.height >= 24 and 3 or 2))
   local n = math.min(#rel, 9, math.max(0, math.floor(body.height / 3) - 1))
   if n > 0 then
     local foot
@@ -1028,9 +1063,9 @@ local function draw_view(self, f)
     for i = 1, n do
       local r = rel[i]
       self.links[i] = r.it.key
-      local at = foot:print(2, i + 1, S.title(i .. " "))
-      foot:print(at, i + 1, r.it.st(r.it.icon))
-      at = foot:print(at + 2, i + 1, S.dim(fit(("%-7s"):format(r.how), 15) .. " "))
+      local at = foot:print(2, i + 1, S.key(i .. " "))
+      draw_icon(foot, at, i + 1, r.it)
+      at = foot:print(at + 3, i + 1, S.dim(fit(("%-7s"):format(r.how), 15) .. " "))
       local right = r.it.right or ""
       foot:print(at, i + 1, (r.it.need and S.danger or S.plain)(fit(r.it.name, foot.width - at - width(right) - 2)))
       foot:print(foot.width - width(right), i + 1, S.dim(right))
@@ -1052,7 +1087,7 @@ local function draw_view(self, f)
       if l[2] then
         local sel = l[2] == m.cur
         if sel then body:print(1, y, on(SEL)((" "):rep(body.width))) end
-        if l[3] then body:print(2, y, on(sel and SEL or "", HEX.title, true)(tostring(l[2]))) end
+        if l[3] then body:print(2, y, on(sel and SEL or "", HEX.key, true)(tostring(l[2]))) end
         body:print(5, y, on(sel and SEL or "", nil, sel)(l[1][1][1]))
       else put(body, 2, y, l[1], w) end
     end
@@ -1064,7 +1099,7 @@ local function draw_view(self, f)
       if i + 2 > body.height then break end
       local sel = i == self.menu.cur
       if sel then body:print(1, i + 2, on(SEL)((" "):rep(body.width))) end
-      local at = body:print(2, i + 2, on(sel and SEL or "", HEX.title, true)(i < 10 and i .. " " or "  "))
+      local at = body:print(2, i + 2, on(sel and SEL or "", HEX.key, true)(i < 10 and i .. " " or "  "))
       local w = body.width - at - 1
       at = body:print(at + 1, i + 2, on(sel and SEL or "", nil, sel)(fit(o[1], w)))
       if o[2] and body.width - at > 6 then body:print(at + 2, i + 2, on(sel and SEL or "", HEX.dim)(fit(o[2], body.width - at - 2))) end
@@ -1087,7 +1122,7 @@ local function draw_view(self, f)
     end
     if it.cage.STATE == "RUNNING" then
       local y2 = math.max(1, #panes) + 2
-      if y2 <= body.height then put(body, 2, y2, { { "enter", S.title }, { #panes > 0 and " go to one of these, or open a new shell    " or " open a new shell    ", S.dim }, { "s", S.title }, { " new shell", S.dim } }) end
+      if y2 <= body.height then put(body, 2, y2, { { "enter", S.key }, { #panes > 0 and " go to one of these, or open a new shell    " or " open a new shell    ", S.dim }, { "s", S.key }, { " new shell", S.dim } }) end
     end
     return
   end
@@ -1125,14 +1160,28 @@ local function draw_view(self, f)
   end
 end
 
+-- U.keys, in the colors of this block.
+local function show_keys(f, y, _, ...)
+  local all, x, tail = { ... }, 2, 0
+  local function w(k) return width(k[1] .. " " .. k[2]) + 3 end
+  for i = math.max(1, #all - 1), #all do tail = tail + w(all[i]) end
+  for i, k in ipairs(all) do
+    if i > #all - 2 or x + w(k) + tail <= f.width + 3 then
+      x = f:print(x, y, S.key(k[1]))
+      x = f:print(x, y, S.dim(" " .. k[2] .. "   "))
+    end
+  end
+end
+
 local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" },
   { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "a", "also ended corral sessions and their jobs" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" },
-  "Other", { "r", "refresh now" }, { "q", "close the block" },
+  "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "q", "close the block" },
 }
+for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
 U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "edit")
 
 -- Columns for the list: where you put the divider (a share of the width, so it survives a resize), else about a third.
@@ -1171,16 +1220,16 @@ local function draw(self, f)
   elseif self.single then draw_view(self, body) else draw_list(self, body) end
 
   if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
-  if self.typing then return U.keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
+  if self.typing then return show_keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
   local it = current(self)
   local enter = it and (it.held and "approve or deny" or ({ job = "open...", cage = "go into...", agent = "go to pane", pr = "open in..." })[it.kind]) or "open"
-  if self.menu then return U.keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
+  if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
   if it and #TABS[it.kind] > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
   for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "next waiting" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
-  U.keys(foot, 1, "", unpack(keys))
+  show_keys(foot, 1, "", unpack(keys))
 end
 
 -- Two blocks: the list keeps everything it knows and does all the work; the details pane draws from it and hands it its
@@ -1193,8 +1242,8 @@ local function draw_left(self, f)
   self.list_w, self.hidden, self.total = f.width, false, nil
   local body, foot = f:cut_bottom(1)
   draw_list(self, body)
-  if self.typing then return U.keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
-  U.keys(foot, 1, "", { "enter", "open" }, { "/", "filter" }, { "p", "project" }, { "n", "next" }, { "?", "keys" })
+  if self.typing then return show_keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
+  show_keys(foot, 1, "", { "enter", "open" }, { "/", "filter" }, { "p", "project" }, { "n", "next" }, { "?", "keys" })
 end
 
 local function master(view)                          -- the list a details pane belongs to; also after a plugin restart
@@ -1217,12 +1266,12 @@ local function draw_right(view, f)
   local body, foot = rest:cut_bottom(1)
   draw_view(self, body)
   if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
-  if self.menu then return U.keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
+  if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
   local keys = { { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
-  U.keys(foot, 1, "", unpack(keys))
+  show_keys(foot, 1, "", unpack(keys))
 end
 
 -- ------------------------------------------------------------------ actions
@@ -1788,6 +1837,7 @@ local function key(self, ev)
   elseif k == "esc" then if self.filter ~= "" then self.filter = "" elseif self.single then self.single = false else self.only = nil end; rebuild(self)
   elseif k == "p" then next_project(self); rebuild(self)
   elseif k == "g" then self.by_project = not self.by_project; self.state.by_project = self.by_project; self.top = 0; rebuild(self)
+  elseif k == "e" then self.state.emojis = not self.state.emojis; rebuild(self)
   elseif k == "a" then self.old = not self.old; rebuild(self)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = "refreshing..."
   elseif k == "enter" and it then open_item(self, it)

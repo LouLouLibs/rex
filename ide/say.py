@@ -47,11 +47,11 @@ def draw(waiting=False):
     w, h = max(size.columns, 10), max(size.lines, 3)
     head = [("1;38;5;215", "To " + NAME, "  ·  " + ABOUT if ABOUT else "")]
     if STATUS and h >= 7:
-        head.append(("38;5;245", STATUS, ""))
+        head.append(("38;5;243", STATUS, ""))
     lines = []
     for style, a, b in head:
         a = fit(a, w - 2)
-        lines.append(" \x1b[%sm%s\x1b[0;38;5;245m%s\x1b[0m" % (style, a, fit(b, w - 2 - sum(map(wide, a))) if b else ""))
+        lines.append(" \x1b[%sm%s\x1b[0;38;5;243m%s\x1b[0m" % (style, a, fit(b, w - 2 - sum(map(wide, a))) if b else ""))
     if h >= 6:
         lines.append("")
     room, all_rows = max(1, h - len(lines) - 1), rows(w - 5)
@@ -65,7 +65,7 @@ def draw(waiting=False):
             lines.append(" \x1b[38;5;215m%s\x1b[0m %s" % ("❯" if i == 0 else "↑" if i == top else " ", "".join(text[a:b])))
         else:
             lines.append("")
-    foot = "\x1b[38;5;214m" + fit(note, w - 2) if note else "\x1b[38;5;245m" + fit("enter send   shift+enter or ctrl+j new line   esc close", w - 2)
+    foot = "\x1b[38;5;214m" + fit(note, w - 2) if note else "\x1b[38;5;243m" + fit("enter send   shift+enter or ctrl+j new line   esc close", w - 2)
     lines.append(" " + foot + "\x1b[0m")
     out = "\x1b[?25l" + "".join("\x1b[%d;1H%s\x1b[K" % (i + 1, l) for i, l in enumerate(lines[:h]))
     if not waiting:
