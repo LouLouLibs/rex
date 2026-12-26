@@ -1356,7 +1356,7 @@ local function draw_right(view, f)
   if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
   if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
-  local keys = { { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
+  local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
@@ -2054,11 +2054,7 @@ rex.block_type{
   key = function(self, ev)
     local m, k = master(self), ev.text or ev.key
     if not m then if k == "q" or k == "ctrl+c" then self:close() end return end
-    if not m.menu and not m.typing and not m.help then                 -- here, moving means scrolling
-      local to = ({ j = "J", down = "J", k = "K", up = "K" })[k]
-      if to then ev = { key = to, text = to } end
-    end
-    key(m, ev)
+    key(m, ev)                                       -- every key does the same in both panes
   end,
   draw = draw_right,
 }
