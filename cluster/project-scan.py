@@ -12,7 +12,7 @@ usage: project-scan.py KIND PROJECTS [NAME]
 PROJECTS is JSON: [{"name": ..., "paths": [...], "skip": [folder names]}]. Results are kept in OUT and shared, so
 several blocks do not repeat the work; "KIND!" asks for new ones. /usr/bin/python3 is 3.6 on the cluster.
 """
-import fcntl, json, os, re, subprocess, sys, time
+import fcntl, hashlib, json, os, re, stat, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 OUT = os.path.expanduser("~/.local/state/rex-cluster")
@@ -30,7 +30,7 @@ def out(argv, timeout=30, env=None):
                        env=dict(os.environ, **(env or {})))
     if p.returncode:
         raise RuntimeError("%s: %s" % (argv[0], (p.stderr.decode(errors="replace").strip() or "exit %d" % p.returncode).split("\n")[0]))
-    return p.stdout.decode(errors="replace")
+    return p.stdout.decode(errors="surrogateescape" if argv[0] == "git" else "replace")
 
 
 def load(path):
@@ -166,22 +166,94 @@ def checkouts(project):
 
 
 def git(d, opts, *args):
-    # nothing in the checkout's own config may run a program here
-    return out(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", d] + opts + list(args), 25, {"GIT_TERMINAL_PROMPT": "0"}).strip("\n")
+    """An agent can write to these repositories, and git runs programs that a repository's own settings name. So: none of
+    those, no network, and never a git command that compares with the files on disk (that runs the repository's filters)."""
+    safe = ["fsmonitor=false", "hooksPath=/dev/null", "pager=cat"]
+    return out(["git"] + [x for s in safe for x in ("-c", "core." + s)] + ["-c", "protocol.allow=never", "-C", d]
+               + (opts or ["--git-dir=" + d + "/.git", "--work-tree=" + d]) + list(args), 25,
+               {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"}).strip("\n")
+
+
+ENTRY = re.compile(r"(\d{6}) ([0-9a-f]+) (\d)\t([^\0]*)\0\s+ctime: \d+:\d+\s+mtime: (\d+):(\d+)\s+dev: \d+\s+ino: \d+\s+uid: \d+\s+gid: \d+"
+                   r"\s+size: (\d+)\s+flags: ([0-9a-f]+)\n")
+
+
+def differs(path, mode, blob, at, size, written, modes):
+    """Whether a file is not what git last saw. Like git, reads it only when its date or size leaves a doubt."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode) != (mode == "120000") or not (stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        return True
+    if modes and mode != "120000" and bool(st.st_mode & 0o100) != (mode == "100755"):
+        return True
+    if size and st.st_size & 0xffffffff != size:
+        return True
+    if size and st.st_mtime_ns == at and at < written:
+        return False
+    h = hashlib.sha1() if len(blob) == 40 else hashlib.sha256()
+    h.update(b"blob %d\0" % st.st_size)
+    try:
+        if mode == "120000":
+            h.update(os.fsencode(os.readlink(path)))
+        else:
+            with open(path, "rb") as f:
+                for part in iter(lambda: f.read(1 << 20), b""):
+                    h.update(part)
+    except OSError:
+        return True
+    return h.hexdigest() != blob
+
+
+def changed(d, opts, born):
+    """Number of files that differ from the last commit, staged or not. Files stored through a filter (git-lfs, line
+    endings) count as changed when rewritten, even with the same content: only the filter could tell."""
+    end = time.time() + 25
+    index = git(d, opts, "rev-parse", "--git-path", "index")
+    try:
+        written = os.stat(os.path.join(d, index)).st_mtime_ns
+    except OSError:
+        written = 0
+    text, pos, rows = git(d, opts, "ls-files", "-z", "-s", "--debug"), 0, []
+    text += "\n" if text else ""
+    while pos < len(text):
+        m = ENTRY.match(text, pos)
+        if not m:
+            raise RuntimeError("cannot read git's list of files")
+        pos = m.end()
+        rows.append(m.groups())
+    names = {r[3] for r in rows}
+    if born:
+        names = set(git(d, opts, "diff-index", "--cached", "-M", "--name-only", "--ignore-submodules=all", "--no-ext-diff", "-z", "HEAD").split("\0")) - {""}
+    try:
+        modes = git(d, opts, "config", "--type=bool", "core.fileMode") != "false"
+    except RuntimeError:
+        modes = True
+    for mode, blob, stage, name, sec, ns, size, flags in rows:
+        if time.time() > end:
+            raise RuntimeError("too many files to compare")
+        if name in names or mode == "160000" or int(flags, 16) & 0x40008000:    # a submodule; or git was told not to look
+            continue
+        if stage != "0" or differs(os.path.join(d, name), mode, blob, int(sec) * 10**9 + int(ns), int(size), written, modes):
+            names.add(name)
+    return len(names)
 
 
 def one_repo(job):
     path, d, opts = job
-    row = {"dir": d, "name": os.path.basename(path) + d[len(path):]}
+    row = {"dir": d, "name": os.path.basename(path) + d[len(path):], "sync": ""}
     try:
-        lines = git(d, opts, "status", "--porcelain=v1", "--branch", "-uno").split("\n")
-        row["changed"] = len(lines) - 1
-        head = lines[0][3:]
-        row["branch"] = "" if head.startswith("HEAD (no branch)") else re.sub(r"^No commits yet on ", "", head).split("...")[0]
-        m = re.search(r"\[(.*)\]$", head)
-        row["sync"] = m.group(1) if m else ""
-        if not row["branch"]:
-            row["branch"] = "at " + git(d, opts, "rev-parse", "--short", "HEAD")
+        try:
+            at = git(d, opts, "rev-parse", "--short", "--verify", "-q", "HEAD")
+        except RuntimeError:
+            at = ""                                        # no commits yet
+        row["changed"] = changed(d, opts, at)
+        try:
+            row["branch"] = git(d, opts, "symbolic-ref", "--short", "-q", "HEAD")
+            row["sync"] = git(d, opts, "for-each-ref", "--format=%(upstream:track,nobracket)", "refs/heads/" + row["branch"]).split("\n")[0]
+        except RuntimeError:
+            row["branch"] = row.get("branch") or "at " + at
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         row["err"] = "git did not answer" if isinstance(e, subprocess.TimeoutExpired) else str(e)
     return row
