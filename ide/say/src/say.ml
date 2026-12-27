@@ -1,4 +1,7 @@
-(* The box for a message to an agent, in a floating pane: say DIR NAME ABOUT STATUS [DRAFT]
+(* The box for a message to an agent, in a floating pane: say DIR FILE
+
+   FILE has the agent's name, its state and what it said last, a line each, and then a draft; it is removed. Not as
+   arguments: anyone on the machine can read those.
 
    It never types into the agent itself. Enter leaves the text in DIR/send; the dashboard (../../init.lua) takes it by
    renaming it, checks the agent's screen, sends it, and answers in DIR/reply: "ok", or why nothing was sent. Then the
@@ -67,6 +70,7 @@ let press ~dir ~draft key { view; sure } =
   | Text s | Paste s -> text (Edit.insert s view.text)
   | New_line -> text (Edit.insert "\n" view.text)
   | Move m -> text (Edit.move ~width m view.text)
+  | Click (x, y) -> text (View.click ~size:(size ()) (x, y) view)
   | Delete m -> text (Edit.delete m view.text)
   | Enter when Edit.is_blank view.text -> note "nothing written yet"
   | Enter -> (
@@ -102,27 +106,26 @@ let raw old =
     c_icrnl = false; c_ixon = false; c_opost = false; c_echo = false; c_echonl = false; c_icanon = false; c_isig = false;
     c_vmin = 1; c_vtime = 0 }
 
-let () =
-  match Array.to_list Sys.argv with
-  | _ :: dir :: name :: about :: status :: rest ->
+(* What to show, and the draft. *)
+let from_file file =
+  let s = read file in
+  ignore (remove file);
+  match String.split_on_char '\n' s with
+  | name :: about :: status :: draft -> (name, about, status, String.concat "\n" draft)
+  | _ -> ("", "", "", "")
+
+let run dir (name, about, status, draft) =
       let stop = Sys.Signal_handle (fun _ -> raise Exit) in
       List.iter (fun s -> Sys.set_signal s stop) [ Sys.sighup; Sys.sigterm ];
       Sys.set_signal Sys.sigwinch (Signal_handle ignore);
       ignore (Unix.umask 0o077);
       Unix.mkdir dir 0o700;
       (try Fun.protect ~finally:(fun () -> clear_away dir) @@ fun () ->
-      let draft =
-        match rest with
-        | file :: _ ->
-            let s = read file in
-            ignore (remove file);
-            Edit.of_string s
-        | [] -> Edit.empty
-      in
+      let draft = if draft = "" then Edit.empty else Edit.of_string draft in
       let old = Unix.tcgetattr Unix.stdin in
       let restore () =
         try
-          out "\x1b[<u\x1b[?2004l\x1b[?1049l\x1b[?25h";
+          out "\x1b[?1006l\x1b[?1000l\x1b[<u\x1b[?2004l\x1b[?1049l\x1b[?25h";
           Unix.tcsetattr Unix.stdin TCSADRAIN old
         with Unix.Unix_error _ -> ()
       in
@@ -130,9 +133,13 @@ let () =
       Unix.tcsetattr Unix.stdin TCSAFLUSH (raw old);
       write (dir ^ "/pid") (string_of_int (Unix.getpid ()));
       let title = String.map (fun c -> if c = '\n' then ' ' else c) (Edit.to_string (Edit.of_string name)) in
-      out ("\x1b]2;Message to " ^ title ^ "\x07\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[>1u");
+      out ("\x1b]2;Message to " ^ title ^ "\x07\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[>1u\x1b[?1000h\x1b[?1006h");
       loop ~dir ~draft "" { view = { name; about; status; text = draft; note = None }; sure = false }
       with Exit -> ())
+
+let () =
+  match Array.to_list Sys.argv with
+  | [ _; dir; file ] -> run dir (from_file file)
   | _ ->
-      prerr_endline "usage: say DIR NAME ABOUT STATUS [DRAFT]";
+      prerr_endline "usage: say DIR FILE";
       exit 2

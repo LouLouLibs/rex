@@ -78,6 +78,18 @@ let rec on_while p t i = if i < length t && p t.text.(i) then on_while p t (i + 
 let in_line c = c <> "\n"
 let in_word c = not (is_space c)
 
+(* Where a row ends for the cursor: a row broken between words ends before the next one starts. *)
+let row_end rows y t = let r = rows.(y) in if y = Array.length rows - 1 || t.text.(r.last) = "\n" then r.last else r.last - 1
+
+let place ~width ~row ~cell t =
+  let rows = rows ~width t in
+  if row >= Array.length rows then { t with pos = length t }
+  else
+    let y = max 0 row in
+    let stop = row_end rows y t in
+    let rec go i left = if i >= stop || left < cells t.text.(i) then i else go (i + 1) (left - cells t.text.(i)) in
+    { t with pos = go rows.(y).first (max 0 cell) }
+
 let vertical ~width d t =
   let rows = rows ~width t in
   let y = row_of rows t.pos in
@@ -85,10 +97,7 @@ let vertical ~width d t =
   | y' when y' < 0 -> 0
   | y' when y' >= Array.length rows -> length t
   | y' ->
-      let r = rows.(y') in
-      (* a row broken between words ends before the next one starts *)
-      let whole = y' = Array.length rows - 1 || t.text.(r.last) = "\n" in
-      min (r.first + t.pos - rows.(y).first) (if whole then r.last else r.last - 1)
+      min (rows.(y').first + t.pos - rows.(y).first) (row_end rows y' t)
 
 let target ~width m t =
   match m with

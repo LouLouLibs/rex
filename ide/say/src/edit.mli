@@ -28,6 +28,9 @@ val insert : string -> t -> t
 val move : width:int -> motion -> t -> t
 (** [width] is the number of cells in a row: up and down go by rows on the screen, not by lines of the text. *)
 
+val place : width:int -> row:int -> cell:int -> t -> t
+(** Puts the cursor where someone clicked: before the character at that cell, or at the end of a shorter row. *)
+
 val delete : motion -> t -> t
 (** Deletes from the cursor to where [Left], [Right], [Home], [End], [Word_left] or [Word_right] would take it. *)
 

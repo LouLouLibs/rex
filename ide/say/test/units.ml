@@ -40,6 +40,18 @@ let () =
             check "cursor in the box" (x >= 0 && x < max 10 width && y >= 0 && y < max 3 h);
             check "height" (Notty.I.height picture = max 3 h)
           done;
+          (* a click on the cursor leaves it there, wherever it is *)
+          List.iter
+            (fun m ->
+              let view = { View.name = "x"; about = ""; status = "s"; text = Edit.move ~width m t; note = None } in
+              List.iter
+                (fun h ->
+                  let size = (width + 5, h) in
+                  let (_, at) = View.draw ~size view in
+                  let again = View.click ~size at view in
+                  if fst at < width + 4 then check "click on the cursor" (snd (View.draw ~size { view with text = again }) = at))
+                [ 3; 6; 9 ])
+            Edit.[ Up; Left; Home; Word_left ];
           ignore (List.fold_left (fun t m -> Edit.move ~width m t) t Edit.[ Up; Up; Left; Down; Home; Up; Word_left; Down; End; Down; Word_right; Up ]))
         [ 5; 12; 40 ])
     samples;
@@ -47,6 +59,12 @@ let () =
   check "new line" (keys "\n\x1b[13;2u\x1b\r\x1b[106;5u" = [ New_line; New_line; New_line; New_line ]);
   check "caps lock" (keys "\x1b[13;65u" = [ Enter ]);
   check "arrows" (keys "\x1b[A\x1bOB\x1b[1;5D" = [ Move Up; Move Down; Move Word_left ]);
+  check "clicks" (keys "\x1b[<0;4;2M\x1b[<0;4;2m\x1b[<64;4;2M\x1b[<2;4;2M\x1b[<0;4M\x1b[<M" = [ Click (3, 1) ]);
+  let put s row cell = let t = Edit.place ~width:9 ~row ~cell (Edit.of_string s) in Edit.to_string (Edit.insert "|" t) in
+  check "click in a word" (put "one two three" 0 5 = "one t|wo three");
+  check "click past a row" (put "one two three" 0 99 = "one two| three" && put "ab\ncd" 0 99 = "ab|\ncd");
+  check "click below" (put "ab\ncd" 7 0 = "ab\ncd|");
+  check "click on half a wide one" (put "日本" 0 1 = "|日本" && put "日本" 0 2 = "日|本");
   check "ignored" (keys "\x1b[I\x1b[99;1u\x1b[5~" = []);
   (* cut anywhere, the keys are the same *)
   let input = "ab€\x1b[1;5D\x1b[200~x\ry\x1b[201~\x1bb🙂\r" in

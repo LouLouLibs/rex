@@ -1,11 +1,15 @@
-# The box for a message to an agent, in a floating pane: say.py DIR NAME ABOUT STATUS [DRAFT]
-# (a program and not a Lua block, because Rex gives pastes only to terminals).
+# The box for a message to an agent, in a floating pane: say.py DIR FILE
+# (a program and not a Lua block, because Rex gives pastes only to terminals). FILE has the agent's name, its state and what it said
+# last, a line each, then a draft; it is removed. Not as arguments: anyone on the machine can read those.
 #
 # It never types into the agent itself. Enter leaves the text in DIR/send; init.lua takes it (renames it), checks the
 # agent's screen, sends it, and answers in DIR/reply: "ok", or why nothing was sent. Then the text is still here.
 import codecs, os, re, select, shutil, signal, sys, termios, time, tty, unicodedata
 
-DIR, NAME, ABOUT, STATUS = sys.argv[1:5]
+DIR, FILE = sys.argv[1:]
+with open(FILE, encoding="utf-8", errors="replace", newline="") as f:
+    NAME, ABOUT, STATUS, DRAFT = (f.read().split("\n", 3) + [""] * 4)[:4]
+os.remove(FILE)
 WAIT = 15                                            # seconds for init.lua to take the text
 text, pos, note, sure = [], 0, None, False
 draft = []                                           # what the box starts with; esc need not ask before dropping that
@@ -144,6 +148,27 @@ def vertical(d):
     pos = min(r[to][0] + pos - r[at][0], last)
 
 
+def click(x, y):
+    """Puts the cursor where someone clicked, by column and row from 1."""
+    global pos
+    size = os.get_terminal_size(1)
+    w, h = max(size.columns, 10), max(size.lines, 3)
+    above = 1 + (1 if STATUS and h >= 7 else 0) + (1 if h >= 6 else 0)
+    room, r = max(1, h - above - 1), rows(w - 5)
+    at = max(i for i, (a, _) in enumerate(r) if a <= pos)
+    top = max(0, min(at - room // 2, len(r) - room))
+    if not above < y <= above + room:
+        return
+    to, left = top + y - above - 1, x - 4
+    if to >= len(r):
+        pos = len(text)
+        return
+    pos, end = r[to][0], r[to][1] if to == len(r) - 1 or text[r[to][1]] == "\n" else r[to][1] - 1
+    while pos < end and left >= wide(text[pos]):
+        left -= wide(text[pos])
+        pos += 1
+
+
 def key(k):
     """One key; True when the box is done."""
     global pos, note, sure
@@ -263,6 +288,13 @@ def main():
                 continue
             else:
                 m = re.match(r"\x1b(?:\[([\x20-\x3f]*[\x40-\x7e])|O([A-Za-z])|([^\[O]))", buf)
+                hit = re.match(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])", buf)
+                if hit:
+                    buf = buf[hit.end():]
+                    if hit.group(1) == "0" and hit.group(4) == "M":
+                        note, sure = None, False
+                        click(int(hit.group(2)), int(hit.group(3)))
+                    continue
                 if m:
                     buf = buf[m.end():]
                     k = named(m.group(1) or m.group(2)) if m.group(3) is None else {
@@ -285,22 +317,20 @@ for s in (signal.SIGHUP, signal.SIGTERM):
     signal.signal(s, stop)
 os.umask(0o077)
 os.makedirs(DIR)
-if len(sys.argv) > 5:
-    with open(sys.argv[5], encoding="utf-8", errors="replace") as f:
-        insert(f.read())
-    os.remove(sys.argv[5])
+if DRAFT:
+    insert(DRAFT)
     draft = list(text)
 old = termios.tcgetattr(0)
 try:
     tty.setraw(0)
     with open(DIR + "/pid", "w") as f:
         f.write(str(os.getpid()))
-    os.write(1, b"\x1b]2;Message to " + re.sub(r"[\x00-\x1f\x7f]", " ", NAME).encode() + b"\x07\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[>1u")
+    os.write(1, b"\x1b]2;Message to " + re.sub(r"[\x00-\x1f\x7f]", " ", NAME).encode() + b"\x07\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[>1u\x1b[?1000h\x1b[?1006h")
     main()
 finally:
     shutil.rmtree(DIR, ignore_errors=True)
     try:
-        os.write(1, b"\x1b[<u\x1b[?2004l\x1b[?1049l\x1b[?25h")
+        os.write(1, b"\x1b[?1006l\x1b[?1000l\x1b[<u\x1b[?2004l\x1b[?1049l\x1b[?25h")
         termios.tcsetattr(0, termios.TCSADRAIN, old)
     except OSError:
         pass

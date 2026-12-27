@@ -10,10 +10,10 @@ def gone(pid,t):
 def run(name,keys,reply="ok",want=None,cols=60,rows=9,draft=None):
     if ONLY not in ("all",name): return
     d=f"{T}/say-{name}"; shutil.rmtree(d,ignore_errors=True)
-    if draft is not None: open(d+".draft","w").write(draft)
+    open(d+".about","w").write("An agent\nidle for 2m\nstatus\n"+(draft or ""))
     pid,fd=pty.fork()
     if pid==0:
-        time.sleep(.2); os.execv(PROG[0],PROG+[d,"An agent","idle for 2m","status"]+([d+".draft"] if draft is not None else []))
+        time.sleep(.2); os.execv(PROG[0],PROG+[d,d+".about"])
     fcntl.ioctl(fd,termios.TIOCSWINSZ,struct.pack("HHHH",rows,cols,0,0))
     out=b""; got=[]
     def rd(t):
@@ -57,4 +57,5 @@ run("splitkey",[b"ab\x1b[1;",b"5DX",b"\r"],want=(["Xab"],True))
 run("draft",[b" more",b"\r"],draft="from a\nfile",want=(["from a\nfile more"],True))
 run("draftesc",[b"\x1b"],draft="from a file",want=([],True))
 run("wide",["日本語テキスト".encode()*6,b"\x1b[A",b"!",b"\r"],cols=30,want=(None,True))
+run("click",[b"one two\nthree",b"\x1b[<0;8;4M\x1b[<0;8;4m",b"X",b"\x1b[<0;30;5M",b"Y",b"\x1b[<65;7;4M",b"Z",b"\x1b[<0;5;9M",b"!",b"\r"],want=(["one Xtwo\nthreeYZ!"],True))
 run("words",[b"one two three",b"\x1bb",b"\x1b[1;5D",b"X",b"\x1bf",b"Y",b"\x15",b"Z",b"\x0b",b"\r"],want=(["Z"],True))

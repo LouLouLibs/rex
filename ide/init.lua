@@ -41,7 +41,7 @@ local S = {
   plain = style{}, bold = style{ bold = true }, bad = style{ fg = HEX.warn },
 }
 local HEX_OF = { [S.dim] = HEX.dim, [S.busy] = HEX.busy, [S.warn] = HEX.warn, [S.bad] = HEX.warn, [S.danger] = HEX.danger, [S.good] = HEX.good }
-local BAR, SEL, URGENT = "#262626", "#3a3a3a", "#3a1a1a"
+local BAR, SEL, URGENT, MILD = "#262626", "#3a3a3a", "#3a1a1a", "#33270f"
 local cache_style = {}
 local function on(bg, fg, bold)                      -- a style with a background, made once
   local k = bg .. (fg or "") .. (bold and "b" or "")
@@ -233,17 +233,22 @@ end
 
 -- What Claude Code itself wrote down about each agent: its last message, whether that ends on a question, your last prompt,
 -- and its recap. By pane; agents.py finds and reads the transcripts, from where it stopped the last time.
+local function know_of(self, a)                       -- only what belongs to the program that runs in that pane now
+  local k = a.app == "claude-code" and self.know[a.id]
+  return k and k.pid == a.pid and k or nil
+end
 local function load_know(self)
   local rows, asked = {}, {}
   for _, a in ipairs(self.agents or {}) do
-    local k = self.know[a.id]
-    if k and (k.pid ~= a.pid or k.name ~= a.name and k.none) then k = nil end
-    if a.app == "claude-code" and tonumber(a.pid) and not (k and k.none and os.time() - k.at < 60) then      -- one that was not found: again in a minute
-      rows[#rows + 1] = table.concat({ a.id, ("%d"):format(a.pid), clean(a.name), k and k.path or "", k and k.path and ("%d"):format(k.size) or "" }, "\t") .. "\n"
-      asked[a.id] = { pid = a.pid, name = a.name, at = os.time(), had = k and k.path and k }
+    if a.app == "claude-code" and tonumber(a.pid) then
+      local k = know_of(self, a)
+      k = k and k.path and k or nil
+      rows[#rows + 1] = rex.json.encode{ block = a.id, pid = ("%d"):format(a.pid), title = clean(a.name), path = k and k.path, size = k and k.size } .. "\n"
+      asked[a.id] = { pid = a.pid, at = os.time(), had = k }
     end
   end
-  if #rows == 0 or (self.jobs_running or {}).know then return end
+  if #rows == 0 then self.know, self.errs.know = {}, nil; return end
+  if (self.jobs_running or {}).know then return end
   local file = ("/tmp/rex-cluster-%s/know-%s"):format(C.USER, self.id:match("[^:]*$"))      -- not as arguments: anyone here can read those
   local f = io.open(file, "w")
   if not f then return end
@@ -251,15 +256,16 @@ local function load_know(self)
   start(self, "know", { "nice", "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/agents.py", file }, function(out, err)
     self.errs.know = err
     if not out then return end
-    local now = {}
-    for _, a in ipairs(self.agents or {}) do now[a.id] = self.know[a.id] end      -- forgets those that are gone
+    local now, is = {}, {}
+    for _, a in ipairs(self.agents or {}) do is[a.id] = a.pid; now[a.id] = know_of(self, a) end      -- forgets those that are gone
     for line in out:gmatch("[^\n]+") do
       local ok, d = pcall(rex.json.decode, line)
       local q = ok and type(d) == "table" and asked[d.block]
-      if q then
-        local k = d.path and not d.first and q.had or {}
+      if q and is[d.block] == q.pid then             -- another program may run in that pane by now
+        local k = {}
+        if d.path and not d.first then for x, v in pairs(q.had or {}) do k[x] = v end end
         for x, v in pairs(d) do k[x] = v end
-        k.pid, k.name, k.at = q.pid, q.name, q.at
+        k.pid, k.at, k.lines = q.pid, q.at, nil
         now[d.block] = k
       end
     end
@@ -464,10 +470,10 @@ end
 -- The question on which an agent stopped, if nobody answered it yet and you did not clear it. Rex only knows that it is done.
 local STALE = 2 * 86400
 local function asks(self, a, cleared_too)
-  local k = self.know[a.id]
-  if not k or not k.question or k.pid ~= a.pid or a.what ~= "done" and a.what ~= "idle" or a.since > k.at or a.tasks > 0 then return nil end
+  local k = know_of(self, a)
+  if not k or not k.question or a.what ~= "done" and a.what ~= "idle" or a.since > k.at or a.tasks > 0 then return nil end
   local c = clear_list()["ask " .. a.id]
-  if os.time() - k.said_at > STALE or c and k.said_at <= c[1] and not cleared_too then return nil end
+  if os.time() - k.said_at > STALE or c and c[3] == k.said_id and not cleared_too then return nil end
   return clean(k.question)
 end
 
@@ -537,8 +543,8 @@ local function rebuild(self)
     local what = ask and "question" or a.what
     local wait, working = WAITS[what], what == "working"
     add{ kind = "agent", key = "agent " .. a.id, what = what, ask = ask, icon = wait and (what == "question" and I.ask or a.what == "auth" and I.key or I.hold) or working and I.run or a.what == "error" and I.fail or a.what == "done" and I.ok or I.idle,
-      st = wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), state = STATE[what] or what, project = project_session(a.where), agent = a, at = a.since,
-      rank = wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and clean(a.name) .. " " .. wait .. (ask and ": " .. ask or a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
+      st = ask and S.warn or wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), state = STATE[what] or what, project = project_session(a.where), agent = a, at = a.since,
+      rank = ask and 0.5 or wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and clean(a.name) .. " " .. wait .. (ask and ": " .. ask or a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
   end
   for name, p in pairs(self.prs or {}) do
     for _, x in ipairs(p.open or {}) do
@@ -844,9 +850,19 @@ local function load_view(self, it, force)
 end
 
 -- Markdown, lightly: headings and code stand out, the rest is wrapped.
+local function no_comments(text)                      -- without <!-- ... -->
+  local out, at = {}, 1
+  while true do
+    local a = text:find("<!--", at, true)
+    local _, b = text:find("-->", a or 1, true)
+    if not a or not b then break end
+    out[#out + 1], at = text:sub(at, a - 1), b + 1
+  end
+  return table.concat(out) .. text:sub(at)
+end
 local function markdown(text, w)
   local out, code = {}, false
-  for l in ((text or ""):gsub("\r", ""):gsub("<!%-%-.-%-%->", "") .. "\n"):gmatch("([^\n]*)\n") do
+  for l in (no_comments((text or ""):gsub("\r", "")) .. "\n"):gmatch("([^\n]*)\n") do
     if l:match("^%s*```") then code = not code
     elseif code then out[#out + 1] = { { "  " .. clean(l), S.good } }
     elseif l:match("^#+ ") then out[#out + 1] = { { clean(l:gsub("^#+ ", "")), S.label } }
@@ -856,6 +872,7 @@ local function markdown(text, w)
     else
       local lead, rest = clean(l:gsub("%*%*", ""):gsub("`", "")):match("^(%s*[%-%*]? ?)(.*)$")
       lead = lead:gsub("[%-%*]", "•")
+      if width(lead) > w / 2 then lead = "" end
       for i, piece in ipairs(U.wrap(rest, w - width(lead))) do out[#out + 1] = { { (i == 1 and lead or (" "):rep(width(lead))) .. piece } } end
     end
   end
@@ -899,13 +916,18 @@ local function recap_text(k) return (clean(k.recap):gsub("%s*%(disable recaps in
 
 -- The About tab: what an agent asks, what it is for, what you said last, and its last message in full.
 local function about_lines(self, it, w)
-  local a, k, out = it.agent, self.know[it.agent.id], {}
+  local a, k, out = it.agent, know_of(self, it.agent), {}
   local function add(...) out[#out + 1] = { ... } end
   if a.app ~= "claude-code" then add{ "only what Claude Code writes down can be read, not " .. clean(a.app), S.dim }; return out end
   if not k or k.none then
     add{ k and k.none and "its messages cannot be shown: " .. clean(k.none) or self.errs.know and "its messages could not be read: " .. clean(self.errs.know) or "loading...", S.dim }
     return out
   end
+  local ago = {}
+  for i, at in ipairs{ k.recap_at or 0, k.prompt_at or 0, k.said_at or 0 } do ago[i] = C.ago(at) end
+  local made = w .. table.concat(ago, " ") .. (it.ask or "")
+  if k.lines and k.made == made then return k.lines end
+  k.lines, k.made = out, made
   local function part(title, at, lines)
     if #lines == 0 then return end
     if #out > 0 then add() end
@@ -920,7 +942,7 @@ local function about_lines(self, it, w)
     end
     return rows
   end
-  if it.ask then part("It asks", nil, plain(it.ask, S.danger)) end
+  if it.ask then part("It asks", nil, plain(it.ask, S.warn)) end
   if k.recap then part("Recap, by Claude Code", k.recap_at, plain(recap_text(k))) end
   if k.prompt then part("You said last", k.prompt_at, plain(k.prompt, nil, 6)) end
   if k.said then part("Its last message", k.said_at, markdown(k.said, w)) end
@@ -943,21 +965,38 @@ local function gauge(f, x, y, label, frac, main, more, st)
 end
 
 local HEAVY = { ["✓"] = "✔", ["✗"] = "✘", ["+"] = "✚" }      -- bold shapes, where there are any
+-- What a click does, by place: { x1, y1, x2, y2, what }, noted while drawing, because a frame does not know where in the block
+-- it sits. at is that place: { dx, dy, the block's list of spots }. Each keeps what was drawn there, in case rows move meanwhile.
+local function spot(at, x1, y1, x2, y2, what)
+  if at then local l = at[3]; l[#l + 1] = { at[1] + x1, at[2] + y1, at[1] + x2, at[2] + y2, what } end
+end
+
 local function draw_icon(f, x, y, it, bg)              -- the small symbol of an item, or its emoji; returns where it ends
   local icon = it.emoji or it.icon
   if it.emoji and not VIVID[icon] then return f:print(x, y, on(bg or "")(icon)) end
-  local color = VIVID[icon]
+  local color = it.ask and HEX.warn or VIVID[icon]      -- amber: it finished; red or pink: it cannot go on without you
   if not it.emoji and (it.st == S.dim and icon ~= I.edit or it.st == S.warn) then color = nil end      -- idle, or went well only at the second try
   return f:print(x, y, on(bg or "", color or HEX_OF[it.st] or HEX.text, true)(HEAVY[icon] or icon))
 end
 
+local function need_style(it) return it.ask and S.warn or S.danger end
+-- What needs you, in order: first what cannot go on without you, then pull requests and questions of agents that are done;
+-- the oldest first in each.
+local function sooner(a, b)
+  local x, y = (a.held or a.agent and not a.ask) and 0 or 1, (b.held or b.agent and not b.ask) and 0 or 1
+  if x ~= y then return x < y end
+  if (a.need_at or 0) ~= (b.need_at or 0) then return (a.need_at or 0) < (b.need_at or 0) end
+  return a.key < b.key
+end
+
 -- The bar: what needs you, then what runs, then the job everything lives in. Always there.
-local function draw_bar(self, f)
-  local need, first, fails, reviews, fix = 0, nil, 0, 0, 0
+local next_need
+local function draw_bar(self, f, at)
+  local need, asking, first, fails, reviews, fix = 0, 0, nil, 0, 0, 0
   local agents = { working = 0, all = 0 }
   local prs = 0
   for _, it in ipairs(self.items) do
-    if it.need then need = need + 1; if not first or (it.need_at or 0) < (first.need_at or 0) then first = it end end
+    if it.need then need = need + 1; if it.ask then asking = asking + 1 end; if not first or sooner(it, first) then first = it end end
     if it.failed then fails = fails + 1 end
     if it.review then reviews = reviews + 1 end
     if it.pr and it.need then fix = fix + 1 end
@@ -982,9 +1021,11 @@ local function draw_bar(self, f)
   local late = self.jobs_at and os.time() - self.jobs_at > 60
   local clock = late and "as of " .. os.date("%H:%M", self.jobs_at) or os.date("%H:%M")
   local idle, left, m = agents.all - agents.working, host and seconds(host.left), self.host_mem
+  local waiting = need - asking
   -- { emoji, name, the one thing to know, its color, more }
   local tiles = {
-    { "🙋", "Needs you", need > 0 and need .. " waiting" or "nothing", need > 0 and "danger" or "dim", fails > 0 and fails .. " job" .. (fails == 1 and "" or "s") .. " failed" or "", fails > 0 and "warn" },
+    { "🙋", "Needs you", waiting > 0 and waiting .. " waiting" or asking > 0 and asking .. " asking" or "nothing", waiting > 0 and "danger" or asking > 0 and "warn" or "dim",
+      (waiting > 0 and asking > 0 and asking .. " asking" .. (fails > 0 and " · " or "") or "") .. (fails > 0 and fails .. " failed" or ""), (fails > 0 or asking > 0) and "warn" },
     { "🚀", "Slurm", run .. " running", run > 0 and "busy" or "dim", (wait > 0 and wait .. " queued · " or "") .. (run > 0 and ("%d CPU · %s"):format(cpus, gtext(mem)) or "") },
     { "📦", "Corral", cages .. " open", cages > 0 and "busy" or "dim", soonest and "next ends in " .. hm(soonest) or "", soonest and soonest < 3600 and "warn" },
     { "🤖", "Agents", agents.working .. " working", agents.working > 0 and "busy" or "dim", idle .. " not working" },
@@ -1000,7 +1041,7 @@ local function draw_bar(self, f)
   if q and q.share then table.insert(tiles, 3, { "🏅", "Priority", q.rank and ("#%d of %d"):format(q.rank, q.users) or "?", share_color(q.share), ("fairshare %.3f"):format(q.share) }) end
 
   -- Each tile has a fixed place for this width of the pane: a number that gets longer moves nothing.
-  local SLOT = { ["Needs you"] = 15, Slurm = 27, Priority = 18, Corral = 20, Agents = 17, ["Pull requests"] = 24, ["Rex job"] = 14 }
+  local SLOT = { ["Needs you"] = 19, Slurm = 27, Priority = 18, Corral = 20, Agents = 17, ["Pull requests"] = 24, ["Rex job"] = 14 }
   local function color(c) return c and HEX[c] or HEX.text end
   for y = 1, f.height do f:print(1, y, on(BAR)((" "):rep(f.width))) end
   if not self.state.emojis then for _, t in ipairs(tiles) do t[1] = QUIET_BAR[t[2]] or "·" end end
@@ -1029,11 +1070,13 @@ local function draw_bar(self, f)
   if self.note_line then
     local y = f.height
     if first then
-      f:print(1, y, on(URGENT)((" "):rep(f.width)))
-      f:print(1, y, on(URGENT, HEX.danger)("▌"))
-      local x2 = f:print(3, y, on(HEX.danger, "#101214", true)(" n ")) + 1
-      if first.emoji then x2 = draw_icon(f, x2, y, first, URGENT) + 1 end
-      f:print(x2, y, on(URGENT)(fit(first.need .. (need > 1 and ("   (+%d more)"):format(need - 1) or ""), f.width - x2 - 2)))
+      local back, mark = first.ask and MILD or URGENT, first.ask and HEX.warn or HEX.danger
+      f:print(1, y, on(back)((" "):rep(f.width)))
+      spot(at, 1, y, f.width, y, function() next_need(self) end)
+      f:print(1, y, on(back, mark)("▌"))
+      local x2 = f:print(3, y, on(mark, "#101214", true)(" n ")) + 1
+      if first.emoji then x2 = draw_icon(f, x2, y, first, back) + 1 end
+      f:print(x2, y, on(back)(fit(first.need .. (need > 1 and ("   (+%d more)"):format(need - 1) or ""), f.width - x2 - 2)))
     else
       local bad = {}
       for k, e in pairs(self.errs) do bad[#bad + 1] = k .. ": " .. e end
@@ -1043,10 +1086,12 @@ local function draw_bar(self, f)
   end
 end
 
-local function draw_list(self, f)
+local select_item, go_to
+local function draw_list(self, f, at)
   local head
   if self.typing or self.filter ~= "" or self.only then
     head, f = f:cut_top(1)
+    if at then at = { at[1], at[2] + 1, at[3] } end
     head:print(2, 1, S.key(fit((self.only and self.only .. "  " or "") .. ((self.typing or self.filter ~= "") and "/" .. self.filter .. (self.typing and "▏" or "") or ""), head.width - 2)))
   end
   local h, n = f.height, #self.rows
@@ -1062,6 +1107,7 @@ local function draw_list(self, f)
     elseif r.note then f:print(4, y, S.dim(r.note))
     elseif r.it then
       local it, sel = r.it, self.top + y == self.cur
+      spot(at, 1, y, f.width, y, function() select_item(self, it.key) end)
       local bg = sel and SEL or nil
       if sel then f:print(1, y, on(SEL)((" "):rep(f.width))); f:print(1, y, on(SEL, HEX.key, true)("▌")) end
       local x = 3
@@ -1073,8 +1119,8 @@ local function draw_list(self, f)
       local state = it.state and f.width >= 50 and it.state
       local room = f.width - x - (state and 18 or width(right) + 1)
       local name = fit(it.name, room)
-      f:print(x, y, sel and on(SEL, it.need and HEX.danger or "#ffffff", true)(name) or it.need and S.danger(name) or it.rank >= 4 and not it.failed and S.dim(name) or S.plain(name))
-      if state then f:print(f.width - 17, y, on(bg or "", it.need and HEX.danger or not sel and HEX.dim or nil)(fit(state, 10))) end
+      f:print(x, y, sel and on(SEL, it.need and HEX_OF[need_style(it)] or "#ffffff", true)(name) or it.need and need_style(it)(name) or it.rank >= 4 and not it.failed and S.dim(name) or S.plain(name))
+      if state then f:print(f.width - 17, y, on(bg or "", it.need and HEX_OF[need_style(it)] or not sel and HEX.dim or nil)(fit(state, 10))) end
       f:print(f.width - width(right), y, (it.soon and on(bg or "", HEX.warn, true) or bg and on(bg) or S.dim)(right))
     end
   end
@@ -1184,8 +1230,8 @@ local function facts(self, it, f)                  -- up to three lines under th
   elseif it.agent then
     local a = it.agent
     line({ it.ask and "stopped on a question" or WAITS[a.what] or a.what, it.st }, { " for " .. C.ago(a.since) .. (a.tasks > 0 and (", +%d in the background"):format(a.tasks) or "") }, { "  ·  " .. clean(a.app) .. "  ·  session " .. clean(a.where), S.dim })
-    if it.ask then line({ it.ask, S.danger }) elseif a.text ~= "" then line({ clean(a.text), it.need and S.danger or S.plain }) end
-    local k = tab_of(self, it) ~= "about" and self.know[a.id]      -- the About tab has all of it
+    if it.ask then line({ it.ask, S.warn }) elseif a.text ~= "" then line({ clean(a.text), it.need and S.danger or S.plain }) end
+    local k = tab_of(self, it) ~= "about" and know_of(self, a)      -- the About tab has all of it
     local word, text = "recap", k and k.recap and recap_text(k)
     if k and not text and k.prompt then word, text = "you", clean(k.prompt) end
     if text then
@@ -1262,7 +1308,7 @@ local function queue_lines(self)
   return out
 end
 
-local function draw_view(self, f)
+local function draw_view(self, f, at)
   local it = current(self)
   if not it then f:print(2, 1, S.dim("Nothing selected.")); return end
   local what = { job = "job", cage = "corral session", agent = "agent", pr = "pull request" }
@@ -1279,6 +1325,7 @@ local function draw_view(self, f)
   for i, t in ipairs(tabs_of(it)) do
     local open = t[1] == tab
     if open then f:print(x, y + 2, S.key(("━"):rep(width(t[2])))) end
+    spot(at, x - 1, y + 1, x + width(t[2]), y + 2, function() self.tabs[it.kind], self.scroll = i, 0 end)
     x = f:print(x, y + 1, (open and S.title or S.dim)(t[2])) + 4
   end
   if s.path then f:print(x + 1, y + 1, S.faint(fit(s.path:match("[^/]*$"), f.width - x - 1))) end
@@ -1286,7 +1333,8 @@ local function draw_view(self, f)
   -- what belongs with it, at the bottom, each with a digit to go there
   local rel = related(self, it)
   self.links = {}
-  local _, body = f:cut_top(y + (f.height >= 24 and 3 or 2))
+  local above = y + (f.height >= 24 and 3 or 2)
+  local _, body = f:cut_top(above)
   local n = math.min(#rel, 9, math.max(0, math.floor(body.height / 3) - 1))
   if n > 0 then
     local foot
@@ -1296,11 +1344,12 @@ local function draw_view(self, f)
     for i = 1, n do
       local r = rel[i]
       self.links[i] = r.it.key
-      local at = foot:print(2, i + 1, S.key(i .. " "))
-      draw_icon(foot, at, i + 1, r.it)
-      at = foot:print(at + 3, i + 1, S.dim(fit(("%-7s"):format(r.how), 15) .. " "))
+      spot(at, 1, f.height - n + i, f.width, f.height - n + i, function() go_to(self, r.it.key) end)
+      local x = foot:print(2, i + 1, S.key(i .. " "))
+      draw_icon(foot, x, i + 1, r.it)
+      x = foot:print(x + 3, i + 1, S.dim(fit(("%-7s"):format(r.how), 15) .. " "))
       local right = r.it.right or ""
-      foot:print(at, i + 1, (r.it.need and S.danger or S.plain)(fit(r.it.name, foot.width - at - width(right) - 2)))
+      foot:print(x, i + 1, (r.it.need and need_style(r.it) or S.plain)(fit(r.it.name, foot.width - x - width(right) - 2)))
       foot:print(foot.width - width(right), i + 1, S.dim(right))
     end
   end
@@ -1319,6 +1368,7 @@ local function draw_view(self, f)
       local l = all[y + skip - (m.seen and 0 or 1)]
       if l[2] then
         local sel = l[2] == m.cur
+        spot(at, 1, above + y, f.width, above + y, function() if self.menu == m then m.cur = l[2] end end)      -- a click never answers, enter does
         if sel then body:print(1, y, on(SEL)((" "):rep(body.width))) end
         if l[3] then body:print(2, y, on(sel and SEL or "", HEX.key, true)(tostring(l[2]))) end
         body:print(5, y, on(sel and SEL or "", nil, sel)(l[1][1][1]))
@@ -1330,7 +1380,8 @@ local function draw_view(self, f)
     body:print(2, 1, S.label(self.menu.title))
     for i, o in ipairs(self.menu) do
       if i + 2 > body.height then break end
-      local sel = i == self.menu.cur
+      local sel, m = i == self.menu.cur, self.menu
+      spot(at, 1, above + i + 2, f.width, above + i + 2, function() if self.menu == m then m.cur = i end end)
       if sel then body:print(1, i + 2, on(SEL)((" "):rep(body.width))) end
       local at = body:print(2, i + 2, on(sel and SEL or "", HEX.key, true)(i < 10 and i .. " " or "  "))
       local w = body.width - at - 1
@@ -1414,9 +1465,10 @@ local HELP = {
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
+  "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
   "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "q", "close the block" },
 }
-for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
+for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question; amber: it is done, and its last message asks" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
 U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "edit")
 
 -- Columns for the list: where you put the divider (a share of the width, so it survives a resize), else about a third.
@@ -1433,13 +1485,16 @@ end
 
 local function draw(self, f)
   self.full_h = f.height
+  local spots = {}
+  self.spots = spots
   f = above_box(self, f)
   if self.help then return U.draw_help(self, f, "Cluster", HELP) end
   self.note_line = next(self.errs) ~= nil
   for _, it in ipairs(self.items) do if it.need then self.note_line = true end end
   local bar, rest = f:cut_top((f.height >= 24 and 3 or 1) + (self.note_line and 1 or 0))
-  draw_bar(self, bar)
+  draw_bar(self, bar, { 0, 0, spots })
   if f.height >= 24 then _, rest = rest:cut_top(1) end
+  local top = f.height - rest.height
   local body, foot = rest:cut_bottom(1)
   local wide = f.width >= WIDE
   self.hidden = not wide and not self.single
@@ -1447,12 +1502,12 @@ local function draw(self, f)
   if wide then
     local w = list_width(self, f.width)
     local left, right = body:cut_left(w)
-    draw_list(self, left)
+    draw_list(self, left, { 0, top, spots })
     local line
     line, right = right:cut_left(1)
     for y = 1, line.height do line:print(1, y, S.faint("│")) end
-    draw_view(self, right)
-  elseif self.single then draw_view(self, body) else draw_list(self, body) end
+    draw_view(self, right, { w + 1, top, spots })
+  elseif self.single then draw_view(self, body, { 0, top, spots }) else draw_list(self, body, { 0, top, spots }) end
 
   if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
   if self.typing then return show_keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
@@ -1478,7 +1533,8 @@ local function draw_left(self, f)
   if not has_view(self) then return draw(self, f) end
   self.list_w, self.hidden, self.total = f.width, false, nil
   local body, foot = f:cut_bottom(1)
-  draw_list(self, body)
+  self.spots = {}
+  draw_list(self, body, { 0, 0, self.spots })
   if self.typing then return show_keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
   show_keys(foot, 1, "", { "enter", "open" }, { "/", "filter" }, { "p", "project" }, { "n", "next" }, { "?", "keys" })
 end
@@ -1492,16 +1548,16 @@ end
 local function draw_right(view, f)
   local self = master(view)
   if not self then f:print(2, 1, S.dim("The list this belongs to is not there. q closes this pane.")); return end
-  view.w, view.h = f.width, f.height
+  view.w, view.h, view.spots = f.width, f.height, {}
   f = above_box(self, f)
   if self.help then return U.draw_help(self, f, "Cluster", HELP) end
   self.note_line = next(self.errs) ~= nil
   for _, it in ipairs(self.items) do if it.need then self.note_line = true end end
   local bar, rest = f:cut_top((f.height >= 24 and 3 or 1) + (self.note_line and 1 or 0))
-  draw_bar(self, bar)
+  draw_bar(self, bar, { 0, 0, view.spots })
   if f.height >= 24 then _, rest = rest:cut_top(1) end
   local body, foot = rest:cut_bottom(1)
-  draw_view(self, body)
+  draw_view(self, body, { 0, f.height - rest.height, view.spots })
   if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
   if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
@@ -1528,7 +1584,7 @@ local function run_in(argv, cwd)
 end
 local HOLD = [["$@" || { echo; echo "press enter to close"; read -r _; }]]        -- an error stays on screen
 
-local function select_item(self, key)
+select_item = function(self, key)
   for i, r in ipairs(self.rows) do
     if r.it and r.it.key == key then
       if self.sel and self.sel ~= key then self.back[#self.back + 1] = self.sel; if #self.back > 50 then table.remove(self.back, 1) end end
@@ -1621,36 +1677,48 @@ local function browser(self, it) float(self, "open", run_in{ "sh", "-c", HOLD, "
 -- m on an agent: choose an answer to what it asks, or send it a message, without going to its pane. What to press is read
 -- from its screen, and read again right before it is sent: if anything changed in between, nothing is sent. A screen that
 -- is not exactly as expected counts as unreadable: better to send you to the pane than to hide a part of a question.
--- Its visible screen, the process that reports its status, and since when it waits for an answer; send(screen, process, since)
--- may return keys to type into it.
+-- Its visible screen; the process that reports its status; since when that waits for an answer ("" if it does not say); and
+-- when its status last changed. send(the same four) may return keys to type into it. The status is read before and after the
+-- screen, so that the two belong together. What is left is the moment between the last look and the key: Rex has no call that
+-- checks and types in one.
+local function status_of(a)
+  local p = rex.call("com.superlogical.terminal.process", { session_id = a.session_id, block_id = a.id })
+  p = p and p.foreground or {}
+  local replaced = (p.name or ""):find("^%.nfs")        -- its file was updated while it runs
+  local st = rex.call("com.superlogical.terminal.program_status", { session_id = a.session_id, block_id = a.id })
+  local who, since, last = nil, "", ""
+  for _, x in ipairs(st and st.records or {}) do       -- the agent must be the program in front: Rex keeps the status of one that quit
+    if x.owner and x.owner.pid == p.pid and (x.owner.name == p.name or replaced) then
+      if (x.effective_app or x.app) == a.app then who = p.pid end
+      if x.state == "blocked" and x.updated_at then since = since .. (x.id or "") .. " " .. tostring(x.updated_at) .. "\n" end
+      if not x.id then last = tostring(x.updated_at) end
+    end
+  end
+  return who, since, last
+end
 local function screen_of(self, a, send)
   local mine = rex.block(self.id)
   local ok, err = rex.call("session.attach", { session_id = a.session_id })
   if not ok then return nil, tostring(err) end
+  local before, since_before = status_of(a)
   local r, why = rex.call("com.superlogical.terminal.format", { session_id = a.session_id, block_id = a.id,
     args = { format = "vt", trim = true, area = { from = { tag = "active", x = 0, y = 0 } } } })
-  local out, who, since = r and (r.content or ""), nil, ""
-  if out then                                        -- the agent must still be the program in front: Rex keeps the status of one that quit
-    local p = rex.call("com.superlogical.terminal.process", { session_id = a.session_id, block_id = a.id })
-    p = p and p.foreground or {}
-    local replaced = (p.name or ""):find("^%.nfs")      -- its file was updated while it runs
-    local st = rex.call("com.superlogical.terminal.program_status", { session_id = a.session_id, block_id = a.id })
-    for _, x in ipairs(st and st.records or {}) do
-      if (x.effective_app or x.app) == a.app and x.owner and x.owner.pid == p.pid and (x.owner.name == p.name or replaced) then who = p.pid; break end
-    end
-    for _, x in ipairs(st and st.records or {}) do if x.state == "blocked" then since = since .. (x.id or "") .. " " .. tostring(x.updated_at) .. "\n" end end
-    if not who then out, why = nil, "the agent is not the program in front there" end
+  local out, who, since, last = r and (r.content or ""), nil, "", ""
+  if out then
+    who, since, last = status_of(a)
+    if not who then out, why = nil, "the agent is not the program in front there"
+    elseif who ~= before or since ~= since_before then out, why = nil, "it changed just now, look again" end
   end
   if out and send then
     local parts
-    parts, why = send(out, who, since)
+    parts, why = send(out, who, since, last)
     out = nil
     if parts then
       out, why = rex.call("com.superlogical.terminal.input", { session_id = a.session_id, block_id = a.id, args = { parts = parts } })
     end
   end
   if mine and mine.session_id ~= a.session_id and not self.jumping then rex.call("session.detach", { session_id = a.session_id }) end
-  if out then return out, who, since end
+  if out then return out, who, since, last end
   return nil, tostring(why)
 end
 
@@ -1775,11 +1843,14 @@ local function box_on(vt, app)
 end
 
 local function answer(self, it, q, n)
+  if self.answering then return end
+  self.answering = true
   local ok, why = screen_of(self, it.agent, function(vt, who, since)
-    local now = who == q.who and since == q.since and question_on(vt, it.agent.app or "")      -- the time tells two prompts with the same words apart
+    local now = who == q.who and since ~= "" and since == q.since and question_on(vt, it.agent.app or "")      -- the time tells two prompts with the same words apart
     if not now or now.print ~= q.print then return nil, "the question changed, look again (m)" end
     return { { text = tostring(n) } }
   end)
+  self.answering = nil
   self.msg = ok and ("answered %s: %d. %s"):format(clean(it.agent.name), n, clean(q.options[n])) or "nothing sent: " .. why
 end
 
@@ -1801,7 +1872,7 @@ local function box_open(self)
   return false
 end
 
-local function message(self, it, before, draft)
+local function message(self, it, before, last, draft)
   local sid, err = C.attach(self)
   if not sid then self.msg = tostring(err); return end
   if box_open(self) then
@@ -1816,22 +1887,19 @@ local function message(self, it, before, draft)
   local box = draft and BOX + 5 or BOX
   local h = math.max(0.2, math.min(0.6, box / rows))
   local dir = ("/tmp/rex-cluster-%s/say-%s-%d"):format(C.USER, self.id:match("[^:]*$"), os.time())
-  local file
-  if draft then                                      -- in a file: anyone on this machine can read a command line
-    file = dir:gsub("say%-", "draft-", 1)
-    local f = io.open(file, "w")
-    if not f then self.msg = "could not write the draft"; return end
-    f:write(draft); f:close()
-  end
   local about = (WAITS[a.what] or a.what) .. " for " .. C.ago(a.since) .. (it.project and "  ·  " .. it.project or "") .. "  ·  session " .. clean(a.where)
+  local file = dir:gsub("say%-", "about-", 1)      -- what it shows: anyone on this machine can read a command line
+  local f = io.open(file, "w")
+  if not f then self.msg = "could not write to /tmp"; return end
+  f:write(table.concat({ clean(a.name), about, it.ask or clean(a.text), draft or "" }, "\n")); f:close()
   local argv = { unpack(SAY) }
-  for _, v in ipairs{ dir, clean(a.name), about, it.ask or clean(a.text), file } do argv[#argv + 1] = v end
+  argv[#argv + 1], argv[#argv + 2] = dir, file
   local made
   made, err = rex.call("session.new_layer", { session_id = sid, bounds = { x + 0.01, 1 - h, 0.98 - x, h }, focus = true,
     layout = { block = { flavor = "com.superlogical.terminal.shell", label = "message", options = run_in(argv) } } })
   if not made then self.msg = "could not open the message box: " .. tostring(err); return end
   C.hand_over(sid, made)
-  self.state.saying = { dir = dir, at = os.time(), who = before, block = made.block_ids and made.block_ids[1], rows = rows >= 24 and box or 0,
+  self.state.saying = { dir = dir, at = os.time(), who = before, last = a.what ~= "working" and last or nil, block = made.block_ids and made.block_ids[1], rows = rows >= 24 and box or 0,
     agent = { id = a.id, session_id = a.session_id, app = a.app, name = a.name } }
   self.scroll = 0
 end
@@ -1843,8 +1911,9 @@ local function take_message(self)
   self.taking = true
   local text = C.slurp(b.dir .. "/taken") or ""
   os.remove(b.dir .. "/taken")
-  local ok, why = screen_of(self, b.agent, function(vt, who)
+  local ok, why = screen_of(self, b.agent, function(vt, who, _, last)
     if who ~= b.who then return nil, "another agent runs in that pane now" end
+    if b.last and last ~= b.last then b.last = last; return nil, "it said more since; look, then enter again" end
     local fine, no = box_on(vt, b.agent.app or "")
     if not fine then return nil, no end
     return { { paste = text }, { key = "enter" } }
@@ -1860,9 +1929,10 @@ end
 
 local function talk(self, it)
   if it.agent.id == self.id then return end
-  local vt, who, since = screen_of(self, it.agent)
+  local vt, who, since, last = screen_of(self, it.agent)
   if not vt then self.msg = "cannot answer here: " .. who; return end
   local q, why = question_on(vt, it.agent.app or "")
+  if q and since == "" then self.msg = "Rex does not say that it waits for this answer; enter goes to its pane"; return end
   if q then
     q.who, q.since = who, since
     local m = { key = it.key, cur = 0, ask = q, title = "Answer " .. clean(it.agent.name) }
@@ -1876,7 +1946,7 @@ local function talk(self, it)
   end
   local fine, no = box_on(vt, it.agent.app or "")
   if not fine then self.msg = (WAITS[it.agent.what] and why or no) .. "; enter goes to its pane"; return end
-  message(self, it, who)
+  message(self, it, who, last)
 end
 
 -- A failed job, or a pull request with something in the way, goes to an agent as a draft in the message box.
@@ -1904,12 +1974,12 @@ local function draft_of(self, it, boxed)
   return table.concat(out, "\n")
 end
 local function hand(self, it, to, boxed)
-  local vt, who = screen_of(self, to.agent)
+  local vt, who, _, last = screen_of(self, to.agent)
   if not vt then self.msg = "cannot write to " .. clean(to.agent.name) .. ": " .. who; return end
   if question_on(vt, to.agent.app or "") then self.msg = clean(to.agent.name) .. " is asking something; answer that first"; return end
   local fine, no = box_on(vt, to.agent.app or "")
   if not fine then self.msg = clean(to.agent.name) .. ": " .. no; return end
-  message(self, to, who, draft_of(self, it, boxed))
+  message(self, to, who, last, draft_of(self, it, boxed))
 end
 local function hand_over(self, it)
   local d = slot(self, it, "around")
@@ -1998,17 +2068,19 @@ local function section(self, d)
   move(self, 1)
 end
 
-local function next_need(self)
+next_need = function(self)
   local all, at = {}, 0
   for _, r in ipairs(self.rows) do if r.it and r.it.need then all[#all + 1] = r.it end end
-  table.sort(all, function(a, b) if a.need_at ~= b.need_at then return (a.need_at or 0) < (b.need_at or 0) end return a.key < b.key end)
+  table.sort(all, sooner)
   for i, it in ipairs(all) do if it.key == self.sel then at = i end end
   if #all == 0 then self.msg = "nothing is waiting for you" .. ((self.only or self.filter ~= "") and " in this part of the list" or "") else select_item(self, all[at % #all + 1].key) end
 end
 
 local function clear_job(self, it)
   if it.ask then
-    local ok = set_cleared("ask " .. it.agent.id, { self.know[it.agent.id].said_at, os.time() })
+    local k = know_of(self, it.agent)
+    if not k or not k.said_id then return end        -- it is gone since the list was drawn
+    local ok = set_cleared("ask " .. it.agent.id, { k.said_at, os.time(), k.said_id })
     rebuild(self)
     self.msg = "this question needs no answer; u brings it back" .. (ok and "" or " (could not be saved: it lasts until Rex restarts)")
     return
@@ -2122,6 +2194,10 @@ local function create(self)
   rebuild(self)
 end
 
+go_to = function(self, key)                       -- a related item, also one that the filter hides
+  if not select_item(self, key) then self.only, self.filter = nil, ""; rebuild(self); select_item(self, key) end
+end
+
 local function key(self, ev)
   local k = ev.text or ev.key
   if k == "ctrl+c" then return quit(self) end
@@ -2162,7 +2238,7 @@ local function key(self, ev)
     self.scroll = 0
   elseif k:match("^[1-9]$") then
     local key = self.links[tonumber(k)]
-    if key and not select_item(self, key) then self.only, self.filter = nil, ""; rebuild(self); select_item(self, key) end
+    if key then go_to(self, key) end
   elseif k == "b" or k == "backspace" then
     local key = table.remove(self.back)
     if key and select_item(self, key) then table.remove(self.back) end
@@ -2203,7 +2279,34 @@ local function key(self, ev)
   self:redraw()
 end
 
-rex.block_type{
+-- The mouse: a click moves the cursor in the list or in a menu, opens a tab or goes to a related item; the wheel moves the
+-- cursor in the list and scrolls the details. Nothing is opened, sent or answered by a click: that takes enter.
+local function mouse(self, ev, view)                 -- view: the details pane, when it happened there
+  if self.help then
+    if ev.kind == "wheel" then key(self, { key = (ev.dy or 0) > 0 and "j" or "k" }) end
+    return
+  end
+  if ev.kind == "wheel" then
+    local dy = ev.dy or 0
+    if dy == 0 or self.menu then return end
+    if self.typing then self.typing = false end      -- the filter stays
+    local right = view or not has_view(self) and (self.total and ev.x > list_width(self, self.total) or not self.total and self.single)
+    return key(self, { key = right and (dy > 0 and "J" or "K") or dy > 0 and "down" or "up" })
+  end
+  if ev.kind ~= "press" or ev.button ~= "left" then return end
+  for _, s in ipairs((view or self).spots or {}) do
+    if ev.x >= s[1] and ev.x <= s[3] and ev.y >= s[2] and ev.y <= s[4] then
+      self.msg, self.typing = nil, false
+      local it = current(self)
+      s[5]()
+      if current(self) ~= it then self.menu = nil end                   -- a menu never outlives the item it is about
+      settle(self); touch(self)
+      return self:redraw()
+    end
+  end
+end
+
+local MAIN = rex.block_type{
   name = "com.loulou.ide.main",
   title = "Cluster IDE (prototype)",
   description = "Slurm jobs, corral sessions, agents and pull requests in one list, with details beside it.",
@@ -2211,8 +2314,9 @@ rex.block_type{
   key = key,
   draw = draw,
 }
+MAIN.on.mouse = function(self, ev) mouse(self, ev) end
 
-rex.block_type{
+local LIST = rex.block_type{
   name = "com.loulou.ide.list",
   title = "Cluster IDE in two panes (prototype)",
   description = "The same, with the details in a pane of their own that it opens beside itself.",
@@ -2233,8 +2337,9 @@ rex.block_type{
     draw_left(self, f)
   end,
 }
+LIST.on.mouse = function(self, ev) mouse(self, ev) end
 
-rex.block_type{
+local DETAILS = rex.block_type{
   name = "com.loulou.ide.details",
   title = "Cluster IDE: details",
   description = "The details pane of the two-pane version. The list opens it.",
@@ -2256,3 +2361,7 @@ rex.block_type{
   end,
   draw = draw_right,
 }
+DETAILS.on.mouse = function(self, ev)
+  local m = master(self)
+  if m then mouse(m, ev, self) end
+end

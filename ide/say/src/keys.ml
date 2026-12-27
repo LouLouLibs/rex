@@ -1,4 +1,4 @@
-type t = Text of string | Paste of string | Enter | New_line | Esc | Move of Edit.motion | Delete of Edit.motion
+type t = Text of string | Paste of string | Enter | New_line | Esc | Move of Edit.motion | Delete of Edit.motion | Click of int * int
 
 let paste_start = "\x1b[200~"
 let paste_end = "\x1b[201~"
@@ -56,6 +56,12 @@ let sequence params last =
   | '~', 3 -> Some (Delete Right)
   | _ -> None
 
+(* ESC [ < button ; column ; row M when a button goes down, m when it is let go. 0 is the left one; shift, alt and ctrl add to it. *)
+let mouse params last =
+  match (last, List.map int_of_string_opt (String.split_on_char ';' params)) with
+  | 'M', [ Some 0; Some x; Some y ] -> Some (Click (x - 1, y - 1))
+  | _ -> None
+
 (* One key that starts with an escape: what it means, if anything, and where it ends; None when it is not complete. *)
 let escape s i =
   let n = String.length s in
@@ -64,7 +70,10 @@ let escape s i =
     match s.[i + 1] with
     | '[' ->
         let rec last j = if j >= n then None else if s.[j] >= '\x40' && s.[j] <= '\x7e' then Some j else last (j + 1) in
-        Option.map (fun j -> (sequence (String.sub s (i + 2) (j - i - 2)) s.[j], j + 1)) (last (i + 2))
+        let meaning j =
+          if s.[i + 2] = '<' then mouse (String.sub s (i + 3) (j - i - 3)) s.[j] else sequence (String.sub s (i + 2) (j - i - 2)) s.[j]
+        in
+        Option.map (fun j -> (meaning j, j + 1)) (last (i + 2))
     | 'O' -> if i + 2 >= n then None else Some (sequence "" s.[i + 2], i + 3)
     | c -> Some (alt c, i + 2)
 

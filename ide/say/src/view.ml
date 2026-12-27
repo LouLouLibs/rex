@@ -15,17 +15,30 @@ let line attr s =
 
 let fit w image = if I.width image <= w then image else I.hsnap ~align:`Left (max 0 (w - 1)) image <|> I.string gray "…"
 
-let draw ~size:(columns, height) t =
-  let columns = max columns 10 and height = max height 3 in
+(* How many rows are above the text, how many it has, and which of its own is the first in view. *)
+let layout ~columns ~height t =
+  let above = 1 + (if t.status <> "" && height >= 7 then 1 else 0) + if height >= 6 then 1 else 0 in
+  let room = max 1 (height - above - 1) in
+  let rows = Edit.rows ~width:(text_width columns) t.text in
+  let y, _ = Edit.cursor rows t.text in
+  (above, room, max 0 (min (y - (room / 2)) (Array.length rows - room)))
+
+let at_least (columns, height) = (max columns 10, max height 3)
+
+let click ~size (x, y) t =
+  let columns, height = at_least size in
+  let above, room, top = layout ~columns ~height t in
+  if y < above || y >= above + room then t.text else Edit.place ~width:(text_width columns) ~row:(top + y - above) ~cell:(x - 3) t.text
+
+let draw ~size t =
+  let columns, height = at_least size in
   let title = line A.(orange ++ st bold) ("To " ^ t.name) <|> if t.about = "" then I.empty else line gray ("  ·  " ^ t.about) in
   let head =
     [ title ] @ (if t.status <> "" && height >= 7 then [ line gray t.status ] else []) @ if height >= 6 then [ I.void 0 1 ] else []
   in
-  let above = List.length head in
-  let room = max 1 (height - above - 1) in
+  let above, room, top = layout ~columns ~height t in
   let rows = Edit.rows ~width:(text_width columns) t.text in
   let y, x = Edit.cursor rows t.text in
-  let top = max 0 (min (y - (room / 2)) (Array.length rows - room)) in
   let row i =
     if i >= Array.length rows then I.void 0 1
     else

@@ -9,6 +9,7 @@ type t =
   | Esc
   | Move of Edit.motion
   | Delete of Edit.motion
+  | Click of int * int  (** column and row, from 0 *)
 
 val parse : final:bool -> string -> t list * string
 (** The keys in the input, and what is left: the start of a key or a paste whose end has not come yet. Wait for the rest,
