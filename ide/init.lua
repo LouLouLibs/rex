@@ -231,10 +231,50 @@ local function load_cages(self)
   end)
 end
 
+-- What Claude Code itself wrote down about each agent: its last message, whether that ends on a question, your last prompt,
+-- and its recap. By pane; agents.py finds and reads the transcripts, from where it stopped the last time.
+local function load_know(self)
+  local rows, asked = {}, {}
+  for _, a in ipairs(self.agents or {}) do
+    local k = self.know[a.id]
+    if k and (k.pid ~= a.pid or k.name ~= a.name and k.none) then k = nil end
+    if a.app == "claude-code" and tonumber(a.pid) and not (k and k.none and os.time() - k.at < 60) then      -- one that was not found: again in a minute
+      rows[#rows + 1] = table.concat({ a.id, ("%d"):format(a.pid), clean(a.name), k and k.path or "", k and k.path and ("%d"):format(k.size) or "" }, "\t") .. "\n"
+      asked[a.id] = { pid = a.pid, name = a.name, at = os.time(), had = k and k.path and k }
+    end
+  end
+  if #rows == 0 or (self.jobs_running or {}).know then return end
+  local file = ("/tmp/rex-cluster-%s/know-%s"):format(C.USER, self.id:match("[^:]*$"))      -- not as arguments: anyone here can read those
+  local f = io.open(file, "w")
+  if not f then return end
+  f:write(table.concat(rows)); f:close()
+  start(self, "know", { "nice", "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/agents.py", file }, function(out, err)
+    self.errs.know = err
+    if not out then return end
+    local now = {}
+    for _, a in ipairs(self.agents or {}) do now[a.id] = self.know[a.id] end      -- forgets those that are gone
+    for line in out:gmatch("[^\n]+") do
+      local ok, d = pcall(rex.json.decode, line)
+      local q = ok and type(d) == "table" and asked[d.block]
+      if q then
+        local k = d.path and not d.first and q.had or {}
+        for x, v in pairs(d) do k[x] = v end
+        k.pid, k.name, k.at = q.pid, q.name, q.at
+        now[d.block] = k
+      end
+    end
+    self.know = now
+  end, 60)
+end
 local function load_agents(self)
   C.agents(self, function(agents, err)
     self.errs.agents = err
-    if agents then self.agents = agents end
+    if not agents then return end
+    self.agents = agents
+    local mark = {}
+    for _, a in ipairs(agents) do mark[#mark + 1] = a.id .. a.what .. a.since end
+    mark = table.concat(mark, " ")
+    if mark ~= self.agents_mark then self.agents_mark = mark; load_know(self) end      -- one started, stopped or went on
   end)
 end
 -- Panes with a shell inside a corral session, by the session's job: each runs srun --jobid JOB on its own terminal.
@@ -347,6 +387,30 @@ local BAD = { OUT_OF_MEMORY = "out of memory", TIMEOUT = "time limit", FAILED = 
 local KINDS = { { "job", "Slurm jobs" }, { "cage", "Corral" }, { "agent", "Agents" }, { "pr", "Pull requests" } }
 local WORD = { job = "job", cage = "corral", agent = "agent", pr = "PR" }
 
+-- The items of a section as rows, with the jobs that a corral session sent below the job that runs it. A family stands where the
+-- first of its members would, so one that needs you brings the others along.
+local function as_tree(items)
+  local by_id, up, kids, rows, done = {}, {}, {}, {}, {}
+  for _, it in ipairs(items) do if it.kind == "job" and it.job then by_id[it.job] = it end end
+  for _, it in ipairs(items) do
+    local p = it.kind == "job" and it.by and by_id[it.by]
+    local x = p
+    while x and x ~= it do x = up[x] end               -- never in a circle
+    if p and not x then up[it] = p; kids[p] = kids[p] or {}; table.insert(kids[p], it) end
+  end
+  local function put_in(it, lead, branch)
+    done[it] = true
+    rows[#rows + 1] = { it = it, tree = branch and lead .. branch or nil }
+    local below = kids[it] or {}
+    for i, k in ipairs(below) do put_in(k, branch and lead .. (branch == "└─ " and "   " or "│  ") or "", i == #below and "└─ " or "├─ ") end
+  end
+  for _, it in ipairs(items) do
+    while up[it] do it = up[it] end
+    if not done[it] then put_in(it, "") end
+  end
+  return rows
+end
+
 -- Everything as items: { kind, key, icon, st, name, right, project, need = why it needs you, rank, and its own data }
 local function current(self) local r = self.rows[self.cur]; return r and r.it end
 
@@ -397,6 +461,16 @@ local function set_cleared(key, value)
   return ok and os.rename(CLEARED .. ".new", CLEARED)
 end
 
+-- The question on which an agent stopped, if nobody answered it yet and you did not clear it. Rex only knows that it is done.
+local STALE = 2 * 86400
+local function asks(self, a, cleared_too)
+  local k = self.know[a.id]
+  if not k or not k.question or k.pid ~= a.pid or a.what ~= "done" and a.what ~= "idle" or a.since > k.at or a.tasks > 0 then return nil end
+  local c = clear_list()["ask " .. a.id]
+  if os.time() - k.said_at > STALE or c and k.said_at <= c[1] and not cleared_too then return nil end
+  return clean(k.question)
+end
+
 local function rebuild(self)
   local items, by_job, cage_of = {}, {}, {}         -- by_job: Slurm jobs; cage_of: the corral session a job runs
   local function add(it) items[#items + 1] = it; return it end
@@ -428,8 +502,12 @@ local function rebuild(self)
     end
   end
   for _, it in ipairs(items) do
-    local c = it.by and cage_of[it.by]
-    if c then it.project = it.project or c.project end
+    local p = it
+    for _ = 1, 5 do                                  -- a job sent by a job that a session sent, and so on
+      if it.project or not p or not p.by then break end
+      it.project = cage_of[p.by] and cage_of[p.by].project
+      p = by_job[p.by]
+    end
   end
   local live = {}                                      -- live runners of corral sessions, by name
   for _, it in ipairs(items) do if it.runs and it.slurm then live[it.slurm.name] = it end end
@@ -455,10 +533,12 @@ local function rebuild(self)
     end
   end
   for _, a in ipairs(self.agents or {}) do
-    local wait, working = WAITS[a.what], a.what == "working"
-    add{ kind = "agent", key = "agent " .. a.id, icon = wait and (a.what == "question" and I.ask or a.what == "auth" and I.key or I.hold) or working and I.run or a.what == "error" and I.fail or a.what == "done" and I.ok or I.idle,
-      st = wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), state = STATE[a.what] or a.what, project = project_session(a.where), agent = a, at = a.since,
-      rank = wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and clean(a.name) .. " " .. wait .. (a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
+    local ask = asks(self, a)
+    local what = ask and "question" or a.what
+    local wait, working = WAITS[what], what == "working"
+    add{ kind = "agent", key = "agent " .. a.id, what = what, ask = ask, icon = wait and (what == "question" and I.ask or a.what == "auth" and I.key or I.hold) or working and I.run or a.what == "error" and I.fail or a.what == "done" and I.ok or I.idle,
+      st = wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), state = STATE[what] or what, project = project_session(a.where), agent = a, at = a.since,
+      rank = wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and clean(a.name) .. " " .. wait .. (ask and ": " .. ask or a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
   end
   for name, p in pairs(self.prs or {}) do
     for _, x in ipairs(p.open or {}) do
@@ -479,7 +559,7 @@ local function rebuild(self)
     local j = it.slurm
     local left = (it.runs or it.kind == "cage" or j) and j and j.state == "RUNNING" and seconds(j.left) or 0
     it.soon = left > 0 and left < SOON
-    it.emoji = it.held and A.held or it.need and (it.agent and A[it.agent.what] or A.fix) or (it.failed or it.agent and it.agent.what == "error") and A.failed or it.soon and A.low or nil
+    it.emoji = it.held and A.held or it.need and (it.agent and A[it.what] or A.fix) or (it.failed or it.agent and it.agent.what == "error") and A.failed or it.soon and A.low or nil
   end
 
   local order = {}
@@ -514,7 +594,7 @@ local function rebuild(self)
     if not self.by_project or #g.items > 0 then
       if #self.rows > 0 then self.rows[#self.rows + 1] = {} end
       self.rows[#self.rows + 1] = { head = g.title, n = count_text(g), err = not self.by_project and ERR[g.id] or nil }
-      for _, it in ipairs(g.items) do self.rows[#self.rows + 1] = { it = it } end
+      for _, r in ipairs(as_tree(g.items)) do self.rows[#self.rows + 1] = r end
       if #g.items == 0 then self.rows[#self.rows + 1] = { note = (LOADED[g.id] or ERR[g.id]) and "none" or "loading..." } end
     end
   end
@@ -555,14 +635,14 @@ end
 local TABS = {
   job = { { "details", "Details" }, { "script", "Script" }, { "log", "Log" }, { "queue", "Queue" } },
   cage = { { "shells", "Shells" }, { "inside", "Container" } },
-  agent = { { "screen", "Screen" } },
+  agent = { { "screen", "Screen" }, { "about", "About" } },
   pr = { { "text", "Description" }, { "files", "Files" }, { "checks", "Checks" }, { "talk", "Comments" }, { "fix", "To fix" } },
 }
 local HELD_TABS = { TABS.job[1], TABS.job[2], TABS.job[3], TABS.job[4], { "changed", "Changes" } }      -- since it was submitted
 local function tabs_of(it) return it.held and HELD_TABS or TABS[it.kind] end
-local function tab_at(self, it)                      -- a held job opens on what it would run; a pull request in trouble on what is wrong
+local function tab_at(self, it)                      -- a held job opens on what it would run; a pull request in trouble on what is wrong; an agent that asks on its message
   local n = self.tabs[it.kind]
-  return n and tabs_of(it)[n] and n or it.held and 2 or it.way and #TABS.pr or 1
+  return n and tabs_of(it)[n] and n or (it.held or it.ask) and 2 or it.way and #TABS.pr or 1
 end
 local function tab_of(self, it) return tabs_of(it)[tab_at(self, it)][1] end
 local function slot(self, it, tab)
@@ -669,7 +749,7 @@ end
 local function load_view(self, it, force)
   local tab = tab_of(self, it)
   load_around(self, it, force)
-  if tab == "shells" or tab == "queue" or tab == "changed" then return end                   -- drawn from what is known already
+  if tab == "shells" or tab == "queue" or tab == "changed" or tab == "about" then return end                   -- drawn from what is known already
   local s, k = slot(self, it, tab)
   local ttl = TTL[it.kind == "pr" and "pr" or tab]
   if s.err then ttl = math.min(ttl, 15) end
@@ -814,6 +894,40 @@ local function pr_lines(d, tab, w)
   return out
 end
 
+-- Claude Code ends its recaps with how to turn them off.
+local function recap_text(k) return (clean(k.recap):gsub("%s*%(disable recaps in /config%)%s*$", "")) end
+
+-- The About tab: what an agent asks, what it is for, what you said last, and its last message in full.
+local function about_lines(self, it, w)
+  local a, k, out = it.agent, self.know[it.agent.id], {}
+  local function add(...) out[#out + 1] = { ... } end
+  if a.app ~= "claude-code" then add{ "only what Claude Code writes down can be read, not " .. clean(a.app), S.dim }; return out end
+  if not k or k.none then
+    add{ k and k.none and "its messages cannot be shown: " .. clean(k.none) or self.errs.know and "its messages could not be read: " .. clean(self.errs.know) or "loading...", S.dim }
+    return out
+  end
+  local function part(title, at, lines)
+    if #lines == 0 then return end
+    if #out > 0 then add() end
+    add({ title, S.label }, { at and at > 0 and "  " .. C.ago(at) .. " ago" or "", S.dim })
+    for _, l in ipairs(lines) do out[#out + 1] = l end
+  end
+  local function plain(text, st, most)
+    local rows = {}
+    for i, l in ipairs(U.wrap(clean(text), w)) do
+      if most and i > most then rows[#rows][1][1] = rows[#rows][1][1] .. " …"; break end
+      rows[i] = { { l, st } }
+    end
+    return rows
+  end
+  if it.ask then part("It asks", nil, plain(it.ask, S.danger)) end
+  if k.recap then part("Recap, by Claude Code", k.recap_at, plain(recap_text(k))) end
+  if k.prompt then part("You said last", k.prompt_at, plain(k.prompt, nil, 6)) end
+  if k.said then part("Its last message", k.said_at, markdown(k.said, w)) end
+  if #out == 0 then add{ "no message yet", S.dim } end
+  return out
+end
+
 -- ------------------------------------------------------------------ drawing
 local pane_name
 local function gauge(f, x, y, label, frac, main, more, st)
@@ -951,8 +1065,9 @@ local function draw_list(self, f)
       local bg = sel and SEL or nil
       if sel then f:print(1, y, on(SEL)((" "):rep(f.width))); f:print(1, y, on(SEL, HEX.key, true)("▌")) end
       local x = 3
-      if it.emoji or it.icon ~= " " then draw_icon(f, it.emoji and self.state.emojis and 2 or x, y, it, bg) end
-      x = 5
+      if r.tree then f:print(x, y, on(bg or "", HEX.faint)(r.tree)); x = x + width(r.tree) end
+      if it.emoji or it.icon ~= " " then draw_icon(f, it.emoji and self.state.emojis and not r.tree and 2 or x, y, it, bg) end
+      x = x + (r.tree and it.emoji and self.state.emojis and 3 or 2)
       if self.by_project then x = f:print(x, y, (bg and on(bg, HEX.dim) or S.dim)(("%-6s "):format(WORD[it.kind]))) end
       local right = fit(it.right or "", math.floor(f.width * 0.4))
       local state = it.state and f.width >= 50 and it.state
@@ -1068,8 +1183,15 @@ local function facts(self, it, f)                  -- up to three lines under th
     if e and e.found then for i = 1, math.min(2, #e.lines) do line({ clean(e.lines[i]), i == 1 and S.warn or S.dim }) end end
   elseif it.agent then
     local a = it.agent
-    line({ WAITS[a.what] or a.what, it.st }, { " for " .. C.ago(a.since) .. (a.tasks > 0 and (", +%d in the background"):format(a.tasks) or "") }, { "  ·  " .. clean(a.app) .. "  ·  session " .. clean(a.where), S.dim })
-    if a.text ~= "" then line({ clean(a.text), it.need and S.danger or S.plain }) end
+    line({ it.ask and "stopped on a question" or WAITS[a.what] or a.what, it.st }, { " for " .. C.ago(a.since) .. (a.tasks > 0 and (", +%d in the background"):format(a.tasks) or "") }, { "  ·  " .. clean(a.app) .. "  ·  session " .. clean(a.where), S.dim })
+    if it.ask then line({ it.ask, S.danger }) elseif a.text ~= "" then line({ clean(a.text), it.need and S.danger or S.plain }) end
+    local k = tab_of(self, it) ~= "about" and self.know[a.id]      -- the About tab has all of it
+    local word, text = "recap", k and k.recap and recap_text(k)
+    if k and not text and k.prompt then word, text = "you", clean(k.prompt) end
+    if text then
+      local rows = U.wrap(text, f.width - 10)
+      for i = 1, math.min(2, #rows) do line({ i == 1 and ("%-7s"):format(word) or "       ", S.dim }, { rows[i] .. (i == 2 and rows[3] and " …" or "") }) end
+    end
   elseif it.pr then
     local x, d = it.pr, (slot(self, it, "text")).pr
     local rv = x.draft and "draft" or ({ APPROVED = "approved, not merged", CHANGES_REQUESTED = "changes requested", REVIEW_REQUIRED = "needs a review" })[x.review] or "open"
@@ -1247,6 +1369,7 @@ local function draw_view(self, f)
   end
   if tab == "queue" then lines = queue_lines(self) end
   if tab == "changed" then lines = changed_lines(self, it) end
+  if tab == "about" then lines = about_lines(self, it, body.width - 3) end
   if tab == "fix" then lines = fix_lines(self, it, body.width - 3) end
   if tab == "script" and lines then
     local w = body.width - 3
@@ -1287,7 +1410,7 @@ end
 
 local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" },
-  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished or failed job; u brings it back" }, { "a", "also cleared jobs and ended corral sessions" },
+  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, or an agent's question; u brings it back" }, { "a", "also cleared jobs and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
@@ -1498,14 +1621,15 @@ local function browser(self, it) float(self, "open", run_in{ "sh", "-c", HOLD, "
 -- m on an agent: choose an answer to what it asks, or send it a message, without going to its pane. What to press is read
 -- from its screen, and read again right before it is sent: if anything changed in between, nothing is sent. A screen that
 -- is not exactly as expected counts as unreadable: better to send you to the pane than to hide a part of a question.
--- Its visible screen, and the process that reports its status; send(screen, process) may return keys to type into it.
+-- Its visible screen, the process that reports its status, and since when it waits for an answer; send(screen, process, since)
+-- may return keys to type into it.
 local function screen_of(self, a, send)
   local mine = rex.block(self.id)
   local ok, err = rex.call("session.attach", { session_id = a.session_id })
   if not ok then return nil, tostring(err) end
   local r, why = rex.call("com.superlogical.terminal.format", { session_id = a.session_id, block_id = a.id,
     args = { format = "vt", trim = true, area = { from = { tag = "active", x = 0, y = 0 } } } })
-  local out, who = r and (r.content or ""), nil
+  local out, who, since = r and (r.content or ""), nil, ""
   if out then                                        -- the agent must still be the program in front: Rex keeps the status of one that quit
     local p = rex.call("com.superlogical.terminal.process", { session_id = a.session_id, block_id = a.id })
     p = p and p.foreground or {}
@@ -1514,18 +1638,19 @@ local function screen_of(self, a, send)
     for _, x in ipairs(st and st.records or {}) do
       if (x.effective_app or x.app) == a.app and x.owner and x.owner.pid == p.pid and (x.owner.name == p.name or replaced) then who = p.pid; break end
     end
+    for _, x in ipairs(st and st.records or {}) do if x.state == "blocked" then since = since .. (x.id or "") .. " " .. tostring(x.updated_at) .. "\n" end end
     if not who then out, why = nil, "the agent is not the program in front there" end
   end
   if out and send then
     local parts
-    parts, why = send(out, who)
+    parts, why = send(out, who, since)
     out = nil
     if parts then
       out, why = rex.call("com.superlogical.terminal.input", { session_id = a.session_id, block_id = a.id, args = { parts = parts } })
     end
   end
   if mine and mine.session_id ~= a.session_id and not self.jumping then rex.call("session.detach", { session_id = a.session_id }) end
-  if out then return out, who end
+  if out then return out, who, since end
   return nil, tostring(why)
 end
 
@@ -1650,8 +1775,8 @@ local function box_on(vt, app)
 end
 
 local function answer(self, it, q, n)
-  local ok, why = screen_of(self, it.agent, function(vt, who)
-    local now = who == q.who and question_on(vt, it.agent.app or "")
+  local ok, why = screen_of(self, it.agent, function(vt, who, since)
+    local now = who == q.who and since == q.since and question_on(vt, it.agent.app or "")      -- the time tells two prompts with the same words apart
     if not now or now.print ~= q.print then return nil, "the question changed, look again (m)" end
     return { { text = tostring(n) } }
   end)
@@ -1700,7 +1825,7 @@ local function message(self, it, before, draft)
   end
   local about = (WAITS[a.what] or a.what) .. " for " .. C.ago(a.since) .. (it.project and "  ·  " .. it.project or "") .. "  ·  session " .. clean(a.where)
   local argv = { unpack(SAY) }
-  for _, v in ipairs{ dir, clean(a.name), about, clean(a.text), file } do argv[#argv + 1] = v end
+  for _, v in ipairs{ dir, clean(a.name), about, it.ask or clean(a.text), file } do argv[#argv + 1] = v end
   local made
   made, err = rex.call("session.new_layer", { session_id = sid, bounds = { x + 0.01, 1 - h, 0.98 - x, h }, focus = true,
     layout = { block = { flavor = "com.superlogical.terminal.shell", label = "message", options = run_in(argv) } } })
@@ -1735,11 +1860,11 @@ end
 
 local function talk(self, it)
   if it.agent.id == self.id then return end
-  local vt, who = screen_of(self, it.agent)
+  local vt, who, since = screen_of(self, it.agent)
   if not vt then self.msg = "cannot answer here: " .. who; return end
   local q, why = question_on(vt, it.agent.app or "")
   if q then
-    q.who = who
+    q.who, q.since = who, since
     local m = { key = it.key, cur = 0, ask = q, title = "Answer " .. clean(it.agent.name) }
     for i, t in ipairs(q.options) do
       if t:match("^Type something") or t:match("^Chat about") then m[i] = { t, "in its pane", function(it) jump(self, it.agent) end, anyway = true }
@@ -1882,7 +2007,13 @@ local function next_need(self)
 end
 
 local function clear_job(self, it)
-  if not it.over then self.msg = "c clears a finished job from the list; this is not one"; return end
+  if it.ask then
+    local ok = set_cleared("ask " .. it.agent.id, { self.know[it.agent.id].said_at, os.time() })
+    rebuild(self)
+    self.msg = "this question needs no answer; u brings it back" .. (ok and "" or " (could not be saved: it lasts until Rex restarts)")
+    return
+  end
+  if not it.over then self.msg = "c clears a finished job, or the question of an agent; this is neither"; return end
   local ok = set_cleared(it.clear, not it.cleared and { it.group["end"], os.time() } or nil)
   rebuild(self)
   self.msg = it.cleared and "back in the list" or "cleared " .. clean(it.group.name) .. "; u brings it back"
@@ -1896,7 +2027,17 @@ local function unclear(self)                         -- the one cleared last, of
       if c and g["end"] <= c[1] and (not at or c[2] >= at) then key, at = name .. "\t" .. g.name, c[2] end
     end
   end
-  if not key then self.msg = "no cleared job to bring back"; return end
+  local back
+  for _, a in ipairs(self.agents or {}) do
+    local c = clear_list()["ask " .. a.id]
+    if c and (not at or c[2] >= at) and not asks(self, a) and asks(self, a, true) then key, at, back = "ask " .. a.id, c[2], a end
+  end
+  if back then
+    set_cleared(key, nil); rebuild(self)
+    self.msg = "asks again: " .. clean(back.name)
+    return select_item(self, "agent " .. back.id)
+  end
+  if not key then self.msg = "nothing cleared to bring back"; return end
   set_cleared(key, nil)
   rebuild(self)
   self.msg = "back in the list: " .. clean(key:match("\t(.*)"))
@@ -1945,6 +2086,7 @@ end
 
 local function create(self)
   self.errs, self.items, self.rows, self.by_key, self.by_job, self.cache, self.logs, self.peak, self.tabs, self.back, self.links = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
+  self.know = {}
   self.held, self.filter, self.cur, self.scroll, self.results, self.log_wait = {}, "", 1, 0, {}, {}
   self.by_project = self.state.by_project
   self:set_title("Cluster IDE")
@@ -1969,7 +2111,7 @@ local function create(self)
     self:redraw()
   end)
   self:every(5, function() load_agents(self) end)
-  self:every(10, function() load_jobs(self); load_held(self) end)
+  self:every(10, function() load_jobs(self); load_held(self); load_know(self) end)
   self:every(15, function() load_cages(self); load_panes(self); self.host_mem = host_mem() end)
   self:every(30, function() load_mem(self); load_scan(self, "jobs") end)
   self:every(60, function() load_prio(self) end)

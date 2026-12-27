@@ -149,7 +149,7 @@ function M.agents(self, done)
         end
         local r = block or root or p.records[1]
         agents[#agents + 1] = { id = p.block_id, session_id = p.session_id, window_id = p.window_id, where = p.session,
-          name = p.title ~= "" and p.title or p.label, app = r.effective_app or r.app, tasks = tasks, since = epoch(r.updated_at),
+          pid = (root or r).owner and (root or r).owner.pid, name = p.title ~= "" and p.title or p.label, app = r.effective_app or r.app, tasks = tasks, since = epoch(r.updated_at),
           what = r.state == "blocked" and (r.kind or "blocked") or r.state, text = r.msg or r.title or "" }
       end
     end
