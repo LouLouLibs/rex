@@ -1,6 +1,7 @@
 # What happened around one job, as JSON; it only reads. Run by init.lua:
 #   job.py held DIR SINCE NAME       a job corral holds: what changed in its code since it was submitted, and its earlier runs
 #   job.py failed DIR ID LOG         a job that failed: its log, the error in it, how much memory it used
+#   job.py stalled HOSTJOB            my running jobs that do nothing any more, except HOSTJOB (Rex runs in it)
 # DIR is corral's folder of the job (.../jobs/N), or for a job of your own the folder it was submitted from.
 import hashlib, json, os, re, subprocess, sys, tempfile, time
 
@@ -277,9 +278,129 @@ def failed(folder, job, log):
             "session_job": (re.findall(r"\d+", slurp(j.session + "/job.id")) or [None])[0] if j.session else None}
 
 
+# A running job counts as stalled when for STILL seconds nothing was written to its log and it did next to nothing. Slurm only
+# knows totals, so what was seen last time is kept in SEEN: { job: [when, CPU seconds, bytes, idle since] }.
+STILL = 1800
+CORES, BYTES = 0.05, 10000                           # less than this a second, over all its steps, is nothing
+SEEN = "/tmp/rex-cluster-%s/stalled.json" % (os.environ.get("USER") or os.getuid())      # the folder is private
+FIELDS = "JobID", "JobArrayID", "State", "StartTime", "SubmitTime", "BatchFlag", "BatchHost", "AllocNodes", "Name", "StdOut", "StdErr", "WorkDir"
+SEP = "\x1f"
+
+
+def when(s):
+    try:
+        return time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def total(text, name):
+    """One number of Slurm's cpu=1-02:03:04,...,fs/disk=12.5K: seconds or bytes."""
+    m = re.search(r"(?:^|,)%s=([^,]*)" % re.escape(name), text)
+    if not m:
+        return 0
+    if name == "cpu":
+        days, _, rest = m.group(1).rpartition("-")
+        n = 0
+        for x in rest.split(":"):
+            n = n * 60 + float(x)
+        return n + 86400 * int(days or 0)
+    return kb(m.group(1)) * 1024
+
+
+def used(ids):
+    """{ job: (CPU seconds, bytes read and written) }, for the jobs Slurm answers for."""
+    # sstat fails as a whole when one job ends meanwhile, but still prints the others
+    p = subprocess.run(["sstat", "-a", "-n", "-P", "-j", ",".join(ids), "--format=JobID,TRESUsageInTot%500,TRESUsageOutTot%500"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV, timeout=40)
+    res = {}
+    for line in p.stdout.decode(errors="replace").split("\n"):
+        f = line.split("|")
+        job, _, step = f[0].partition(".")
+        if len(f) < 3 or step == "extern":           # not the job's own programs, and its numbers can be nonsense
+            continue
+        cpu, disk = res.get(job, (0, 0))
+        res[job] = cpu + total(f[1], "cpu"), disk + total(f[1], "fs/disk") + total(f[2], "fs/disk")
+    return res
+
+
+def logs_of(j):
+    """The files a running job writes to, also when it runs in a container."""
+    known = {"j": j["JobID"], "J": j["JobID"], "A": j["JobArrayID"].split("_")[0], "a": j["JobArrayID"].partition("_")[2], "x": j["Name"], "u": os.environ.get("USER", ""), "%": "%"}
+
+    def full(path):
+        path = re.sub(r"%(\d*)([jJAaxu%])", lambda m: known[m.group(2)].zfill(int(m.group(1) or 0)), path)
+        return path if path.startswith("/") and "%" not in path else None
+
+    res = [full(j["StdOut"]), full(j["StdErr"])]
+    if "/slurm/jobs/" in j["WorkDir"]:
+        c = Job(j["WorkDir"])
+        for name in ("CORRAL_JOB_OUT", "CORRAL_JOB_ERR"):
+            own = full(c.var(name)) if c.session else None
+            own = own and c.outside(os.path.normpath(own))
+            if own and c.reaches(own):
+                res.append(own)
+    return [p for p in res if p and p != "/dev/null"]
+
+
+def stalled(host):
+    text = out(["squeue", "--me", "-h", "-O", ",".join("%s:%s" % (f, SEP) for f in FIELDS)], timeout=25)
+    if text is None:
+        raise RuntimeError("squeue failed")
+    jobs = [dict(zip(FIELDS, line.split(SEP))) for line in text.split("\n") if line.count(SEP) >= len(FIELDS)]
+    look = []
+    for j in jobs:
+        if j["State"] != "RUNNING" or j["JobID"] == host or j["BatchFlag"] != "1" or j["Name"].startswith("ondemand/"):
+            continue                                 # interactive ones and desktops wait for you
+        if re.search(r"/apptainer/.*job-(?:%j|\d+)\.log$", j["StdOut"]):
+            continue                                 # a corral session: so does its agent
+        start, node = when(j["StartTime"]), j["BatchHost"].split(".")[0]
+        if any(k is not j and k["AllocNodes"].split(".")[0] == node and (when(k["SubmitTime"]) or 0) >= (start or 0) for k in jobs):
+            continue                                 # it waits for jobs that it sent itself, as Snakemake does
+        if start:
+            look.append((j, start))
+    try:
+        with open(SEEN) as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    now, use, keep, res = time.time(), used([j["JobID"] for j, _ in look]) if look else {}, {}, {}
+    for j, start in look:
+        job = j["JobID"]
+        u, old = use.get(job) or use.get(j["JobArrayID"]), seen.get(job)
+        if not u:                                    # no answer for this one now: nothing is said about it
+            if old:
+                keep[job] = old
+            continue
+        past = now - old[0] if old else None
+        if past is None or past > 900 or past < 0 or u[0] < old[1] or u[1] < old[2]:
+            keep[job] = [now, u[0], u[1], now]       # new, not watched for a while, or a step ended
+        elif past < 60:                              # another dashboard just looked
+            keep[job] = old
+        else:
+            idle = (u[0] - old[1]) / past < CORES and (u[1] - old[2]) / past < BYTES
+            keep[job] = [now, u[0], u[1], old[3] if idle else now]
+        since, wrote = keep[job][3], None
+        for p in logs_of(j):
+            try:
+                wrote = max(wrote or 0, os.stat(p).st_mtime)
+            except OSError:
+                pass
+        since = max(since, wrote or 0, start)
+        if now - since >= STILL:
+            res[job] = {"since": int(since), "wrote": int(wrote) if wrote else None}
+    try:
+        with open("%s.%d" % (SEEN, os.getpid()), "w") as f:
+            json.dump(keep, f)
+        os.rename(f.name, SEEN)
+    except OSError as e:
+        raise RuntimeError("cannot remember what jobs did: %s" % e)
+    return res
+
+
 try:
     a = sys.argv[1:]
-    json.dump(held(a[1], int(a[2]), a[3]) if a[0] == "held" else failed(a[1], a[2], a[3]), sys.stdout)
+    json.dump(held(a[1], int(a[2]), a[3]) if a[0] == "held" else stalled(a[1]) if a[0] == "stalled" else failed(a[1], a[2], a[3]), sys.stdout)
 except subprocess.TimeoutExpired as e:
     sys.exit("%s did not answer" % e.cmd[0])
 except (RuntimeError, OSError) as e:

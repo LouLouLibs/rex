@@ -353,6 +353,16 @@ local function load_prio(self)
     self.prio = d
   end, 50)                                           -- the machine can be busy; the last answer stays meanwhile
 end
+-- Running jobs that do nothing any more, from job.py: job -> { since, wrote = when its log was last written to }.
+local function load_stalled(self)
+  start(self, "stalled", { "nice", "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/job.py", "stalled", HOST_JOB or "" }, function(out, err)
+    local ok, d = pcall(rex.json.decode, out or "")
+    ok = ok and type(d) == "table"
+    self.stall_miss = ok and 0 or (self.stall_miss or 0) + 1      -- the machine can be busy: once is nothing
+    self.errs["stalled jobs"] = self.stall_miss > 2 and (err or "unreadable answer") or nil
+    self.stalled = ok and d or self.stall_miss <= 2 and self.stalled or {}
+  end, 90)
+end
 -- 1 = no recent use, 0.5 = using exactly your share, 0 = heavy use; a place in the queue on the same scale
 local function share_color(v) return v >= 0.3 and "good" or v >= 0.05 and "warn" or "bad" end
 local function rank_part(q)
@@ -381,11 +391,11 @@ end
 
 -- ------------------------------------------------------------------ the list
 local WAITS = { permission = "asks for approval", question = "asks a question", auth = "needs a login", blocked = "waits for you" }
-local ALERT = { permission = "🙋", blocked = "🙋", auth = "🔑", question = "💬", held = "🙋", failed = "💥", low = "🧨", fix = "🚧" }      -- only for what wants attention; not 🔔 ⏳ ⏰: some fonts draw those themselves, small and gray
-local QUIET = { permission = "!", blocked = "!", auth = "⚷", question = "?", held = "!", failed = "✗", low = "◷", fix = "↯" }      -- the same as small symbols; e switches
+local ALERT = { permission = "🙋", blocked = "🙋", auth = "🔑", question = "💬", held = "🙋", failed = "💥", low = "🧨", fix = "🚧", stalled = "💤" }      -- only for what wants attention; not 🔔 ⏳ ⏰: some fonts draw those themselves, small and gray
+local QUIET = { permission = "!", blocked = "!", auth = "⚷", question = "?", held = "!", failed = "✗", low = "◷", fix = "↯", stalled = "⚠" }      -- the same as small symbols; e switches
 local QUIET_BAR = { ["Needs you"] = "!", Slurm = "≡", Priority = "◆", Corral = "▣", Agents = "◉", ["Pull requests"] = "⋈", ["Rex job"] = "⌂" }
 -- What color a small symbol has: strong ones, so that a glance finds them. Names and times keep their quiet colors.
-local VIVID = { ["!"] = "#ff3b3b", ["?"] = "#ff5fff", ["⚷"] = "#ffd700", ["↯"] = "#ff5faf", ["✗"] = "#ff8700", ["◷"] = "#ffaf00", ["●"] = "#00afff", ["✓"] = "#5fff00", ["+"] = "#00ffd7", ["✎"] = "#af87ff" }
+local VIVID = { ["!"] = "#ff3b3b", ["?"] = "#ff5fff", ["⚷"] = "#ffd700", ["↯"] = "#ff5faf", ["✗"] = "#ff8700", ["◷"] = "#ffaf00", ["⚠"] = "#ffaf00", ["●"] = "#00afff", ["✓"] = "#5fff00", ["+"] = "#00ffd7", ["✎"] = "#af87ff" }
 local VIVID_BAR = { ["Needs you"] = "#ff3b3b", Slurm = "#00afff", Priority = "#ffd700", Corral = "#ff8700", Agents = "#5fff00", ["Pull requests"] = "#ff5fff", ["Rex job"] = "#00ffd7" }
 local SOON = 3600                                    -- seconds left from which a job or corral session is about to end
 local STATE = { permission = "approval", question = "question", auth = "login", blocked = "waiting" }      -- in the list, in one word
@@ -467,6 +477,13 @@ local function set_cleared(key, value)
   return ok and os.rename(CLEARED .. ".new", CLEARED)
 end
 
+-- When a job stalled, unless you cleared that; one that went on and stalled again shows again.
+local function stalled_since(self, raw, cleared_too)
+  local x = self.stalled and self.stalled[raw]
+  local c = x and clear_list()["stalled " .. raw]
+  return x and (cleared_too or not c or x.since > c[1]) and x or nil
+end
+
 -- The question on which an agent stopped, if nobody answered it yet and you did not clear it. Rex only knows that it is done.
 local STALE = 2 * 86400
 local function asks(self, a, cleared_too)
@@ -504,7 +521,7 @@ local function rebuild(self)
       local q = j.state == "PENDING" and self.prio and self.prio.by_id[j.raw]
       by_job[j.id] = add{ kind = "job", key = "job " .. j.id, icon = h and I.hold or U.job_icon(j.state, j.why), st = h and S.danger or run and S.busy or S.dim, name = j.id == HOST_JOB and "Rex runs here" or j.name,
         right = run and hm(seconds(j.left)) .. " left" or q and ("queued #%d/%d"):format(q.rank, q.n) or j.state:lower(), queue = q or nil, rank = h and 0 or run and 2 or 3, project = project_of(j.dir) or cage and cage.project, by = by, runs = cage, held = h, slurm = j, job = j.id, sid = j.raw,
-        need = h and "job " .. j.name .. " waits for your approval" or nil, need_at = h and h.since }
+        stalled = run and not cage and stalled_since(self, j.raw) or nil, need = h and "job " .. j.name .. " waits for your approval" or nil, need_at = h and h.since }
     end
   end
   for _, it in ipairs(items) do
@@ -565,7 +582,8 @@ local function rebuild(self)
     local j = it.slurm
     local left = (it.runs or it.kind == "cage" or j) and j and j.state == "RUNNING" and seconds(j.left) or 0
     it.soon = left > 0 and left < SOON
-    it.emoji = it.held and A.held or it.need and (it.agent and A[it.what] or A.fix) or (it.failed or it.agent and it.agent.what == "error") and A.failed or it.soon and A.low or nil
+    it.emoji = it.held and A.held or it.need and (it.agent and A[it.what] or A.fix) or (it.failed or it.agent and it.agent.what == "error") and A.failed or it.stalled and A.stalled or it.soon and A.low or nil
+    if it.stalled then it.note, it.rank = "stalled " .. hm(os.time() - it.stalled.since), 1.5 end
   end
 
   local order = {}
@@ -994,10 +1012,11 @@ local next_need
 local function draw_bar(self, f, at)
   local need, asking, first, fails, reviews, fix = 0, 0, nil, 0, 0, 0
   local agents = { working = 0, all = 0 }
-  local prs = 0
+  local prs, stalled = 0, 0
   for _, it in ipairs(self.items) do
     if it.need then need = need + 1; if it.ask then asking = asking + 1 end; if not first or sooner(it, first) then first = it end end
     if it.failed then fails = fails + 1 end
+    if it.stalled then stalled = stalled + 1 end
     if it.review then reviews = reviews + 1 end
     if it.pr and it.need then fix = fix + 1 end
     if it.kind == "pr" then prs = prs + 1 end
@@ -1026,7 +1045,7 @@ local function draw_bar(self, f, at)
   local tiles = {
     { "🙋", "Needs you", waiting > 0 and waiting .. " waiting" or asking > 0 and asking .. " asking" or "nothing", waiting > 0 and "danger" or asking > 0 and "warn" or "dim",
       (waiting > 0 and asking > 0 and asking .. " asking" .. (fails > 0 and " · " or "") or "") .. (fails > 0 and fails .. " failed" or ""), (fails > 0 or asking > 0) and "warn" },
-    { "🚀", "Slurm", run .. " running", run > 0 and "busy" or "dim", (wait > 0 and wait .. " queued · " or "") .. (run > 0 and ("%d CPU · %s"):format(cpus, gtext(mem)) or "") },
+    { "🚀", "Slurm", run .. " running" .. (stalled > 0 and " · " .. stalled .. " stalled" or ""), stalled > 0 and "warn" or run > 0 and "busy" or "dim", (wait > 0 and wait .. " queued · " or "") .. (run > 0 and ("%d CPU · %s"):format(cpus, gtext(mem)) or "") },
     { "📦", "Corral", cages .. " open", cages > 0 and "busy" or "dim", soonest and "next ends in " .. hm(soonest) or "", soonest and soonest < 3600 and "warn" },
     { "🤖", "Agents", agents.working .. " working", agents.working > 0 and "busy" or "dim", idle .. " not working" },
     { "🔀", "Pull requests", fix > 0 and fix .. " to fix" or reviews .. " to review", fix > 0 and "danger" or reviews > 0 and "busy" or "dim", (fix > 0 and reviews .. " to review · " or "") .. prs .. " open" },
@@ -1117,10 +1136,12 @@ local function draw_list(self, f, at)
       if self.by_project then x = f:print(x, y, (bg and on(bg, HEX.dim) or S.dim)(("%-6s "):format(WORD[it.kind]))) end
       local right = fit(it.right or "", math.floor(f.width * 0.4))
       local state = it.state and f.width >= 50 and it.state
-      local room = f.width - x - (state and 18 or width(right) + 1)
+      local note = it.note and f.width >= 44 and it.note      -- beside the time left, not in its place
+      local room = f.width - x - (state and 18 or width(right) + 1) - (note and width(note) + 2 or 0)
       local name = fit(it.name, room)
       f:print(x, y, sel and on(SEL, it.need and HEX_OF[need_style(it)] or "#ffffff", true)(name) or it.need and need_style(it)(name) or it.rank >= 4 and not it.failed and S.dim(name) or S.plain(name))
       if state then f:print(f.width - 17, y, on(bg or "", it.need and HEX_OF[need_style(it)] or not sel and HEX.dim or nil)(fit(state, 10))) end
+      if note then f:print(f.width - width(right) - width(note) - 2, y, on(bg or "", HEX.warn, true)(note)) end
       f:print(f.width - width(right), y, (it.soon and on(bg or "", HEX.warn, true) or bg and on(bg) or S.dim)(right))
     end
   end
@@ -1202,6 +1223,10 @@ local function facts(self, it, f)                  -- up to three lines under th
       { "  ·  runs on job " .. (it.job or "?") .. (j and j.node ~= "" and " on " .. j.node or ""), S.dim })
   elseif j then
     line({ j.state:lower(), it.st }, { j.node ~= "" and " on " .. j.node or j.why ~= "None" and " (" .. j.why .. ")" or "" }, { "  ·  " .. j.cpus .. " CPU  ·  " .. j.mem .. "  ·  " .. j.part .. "  ·  job " .. j.id, S.dim })
+    if it.stalled then
+      local s = it.stalled
+      line({ "seems stalled for " .. hm(os.time() - s.since), S.warn }, { "  ·  almost no CPU or disk use, " .. (s.wrote and "log silent since " .. os.date("%H:%M", s.wrote) or "and no log to go by") }, { "  ·  c hides this", S.dim })
+    end
     local q = it.queue
     if q then
       local at = start_text(q.start)
@@ -1461,14 +1486,14 @@ end
 
 local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" },
-  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, or an agent's question; u brings it back" }, { "a", "also cleared jobs and ended corral sessions" },
+  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "a", "also cleared jobs and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
   "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "q", "close the block" },
 }
-for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question; amber: it is done, and its last message asks" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
+for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question; amber: it is done, and its last message asks" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "💤  ⚠", "a running job that seems stalled: for half an hour a silent log and almost no CPU use" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
 U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "edit")
 
 -- Columns for the list: where you put the divider (a share of the width, so it survives a resize), else about a third.
@@ -1517,7 +1542,7 @@ local function draw(self, f)
   local keys = { { "enter", enter } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
-  if it and it.over then keys[#keys + 1] = { "c", it.cleared and "bring back" or "clear" } end
+  if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
   if it and #tabs_of(it) > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
   for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "next waiting" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
@@ -1564,7 +1589,7 @@ local function draw_right(view, f)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
-  if it and it.over then keys[#keys + 1] = { "c", it.cleared and "bring back" or "clear" } end
+  if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
   show_keys(foot, 1, "", unpack(keys))
 end
@@ -2085,7 +2110,13 @@ local function clear_job(self, it)
     self.msg = "this question needs no answer; u brings it back" .. (ok and "" or " (could not be saved: it lasts until Rex restarts)")
     return
   end
-  if not it.over then self.msg = "c clears a finished job, or the question of an agent; this is neither"; return end
+  if it.stalled then
+    local ok = set_cleared("stalled " .. it.sid, { it.stalled.since, os.time() })
+    rebuild(self)
+    self.msg = "no longer marked as stalled; u brings it back" .. (ok and "" or " (could not be saved: it lasts until Rex restarts)")
+    return
+  end
+  if not it.over then self.msg = "c clears a finished job, the question of an agent, or the mark of a stalled job; this is none of them"; return end
   local ok = set_cleared(it.clear, not it.cleared and { it.group["end"], os.time() } or nil)
   rebuild(self)
   self.msg = it.cleared and "back in the list" or "cleared " .. clean(it.group.name) .. "; u brings it back"
@@ -2103,6 +2134,16 @@ local function unclear(self)                         -- the one cleared last, of
   for _, a in ipairs(self.agents or {}) do
     local c = clear_list()["ask " .. a.id]
     if c and (not at or c[2] >= at) and not asks(self, a) and asks(self, a, true) then key, at, back = "ask " .. a.id, c[2], a end
+  end
+  local job
+  for _, it in ipairs(self.items) do
+    local c = it.sid and not it.stalled and it.slurm.state == "RUNNING" and stalled_since(self, it.sid, true) and clear_list()["stalled " .. it.sid]
+    if c and (not at or c[2] >= at) then key, at, job = "stalled " .. it.sid, c[2], it end
+  end
+  if job then
+    set_cleared(key, nil); rebuild(self)
+    self.msg = "marked as stalled again: " .. clean(job.name)
+    return select_item(self, job.key)
   end
   if back then
     set_cleared(key, nil); rebuild(self)
@@ -2187,7 +2228,8 @@ local function create(self)
   self:every(15, function() load_cages(self); load_panes(self); self.host_mem = host_mem() end)
   self:every(30, function() load_mem(self); load_scan(self, "jobs") end)
   self:every(60, function() load_prio(self) end)
-  self:every(120, function() load_scan(self, "prs") end)
+  self:every(120, function() load_scan(self, "prs"); load_stalled(self) end)
+  self:after(10, function() load_stalled(self) end)
   self:every(600, function() for k, s in pairs(self.cache) do if not s.busy and os.time() - (s.at or 0) > 600 then self.cache[k] = nil end end end)
   self:after(4, function() load_mem(self) end)
   load_all(self)
