@@ -1,0 +1,9 @@
+(library
+ (name box)
+ (modules edit keys view)
+ (libraries notty-community))
+
+(executable
+ (name say)
+ (modules say)
+ (libraries box unix notty-community notty-community.unix))

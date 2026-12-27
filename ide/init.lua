@@ -1658,9 +1658,12 @@ local function answer(self, it, q, n)
   self.msg = ok and ("answered %s: %d. %s"):format(clean(it.agent.name), n, clean(q.options[n])) or "nothing sent: " .. why
 end
 
--- A message is written in a floating box (say.py) over the bottom of the window; the agent's screen stays in view above
+-- A message is written in a floating box (rex-say) over the bottom of the window; the agent's screen stays in view above
 -- it. The box leaves the text in a file, and take_message sends it from here, so every check is made at that moment.
-local SAY = C.HOME .. "/.config/rex/ide/say.py"
+-- rex-say is the same box in OCaml (source: say/; needs dune and notty-community; dune build, then install src/say.exe as
+-- rex-say). Without it, on a machine where it is not built, say.py does the job.
+local REX_SAY = C.which("rex-say")
+local SAY = REX_SAY:find("/", 1, true) and { REX_SAY } or { "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/say.py" }
 local BOX = 11                                       -- rows of the box, with its frame
 local function box_open(self)
   local b = self.state.saying
@@ -1696,9 +1699,11 @@ local function message(self, it, before, draft)
     f:write(draft); f:close()
   end
   local about = (WAITS[a.what] or a.what) .. " for " .. C.ago(a.since) .. (it.project and "  ·  " .. it.project or "") .. "  ·  session " .. clean(a.where)
+  local argv = { unpack(SAY) }
+  for _, v in ipairs{ dir, clean(a.name), about, clean(a.text), file } do argv[#argv + 1] = v end
   local made
   made, err = rex.call("session.new_layer", { session_id = sid, bounds = { x + 0.01, 1 - h, 0.98 - x, h }, focus = true,
-    layout = { block = { flavor = "com.superlogical.terminal.shell", label = "message", options = run_in{ "/usr/bin/python3", "-I", SAY, dir, clean(a.name), about, clean(a.text), file } } } })
+    layout = { block = { flavor = "com.superlogical.terminal.shell", label = "message", options = run_in(argv) } } })
   if not made then self.msg = "could not open the message box: " .. tostring(err); return end
   C.hand_over(sid, made)
   self.state.saying = { dir = dir, at = os.time(), who = before, block = made.block_ids and made.block_ids[1], rows = rows >= 24 and box or 0,
