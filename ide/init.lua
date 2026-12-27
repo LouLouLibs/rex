@@ -7,7 +7,7 @@
 -- the other blocks down; restart it with: rex api call server.plugin_restart '{"name":"ide"}'):
 --   rex.plugin{ name = "ide", module = "ide" }
 --
--- It reads only, except for m, which types your answer or message into an agent's pane. Opening things (enter) uses
+-- It changes nothing on the cluster, except for m, which types your answer or message into an agent's pane. Opening things (enter) uses
 -- floating panes, and held jobs go to the approval pane of ../cluster.
 -- Data comes from the same places as the other blocks: squeue, corral ls, agents-status.lua and project-scan.py.
 
@@ -375,6 +375,28 @@ local function count_text(g)
   return #out > 0 and table.concat(out, " · ") or "0"
 end
 
+-- Finished jobs you cleared from the list, shared by all dashboards: project and name -> { end of its newest run then, when }.
+-- A newer run brings the line back. Slurm and the other blocks know nothing of this.
+local CLEARED = C.HOME .. "/.local/state/rex-cluster/dashboard-cleared.json"
+local cleared
+local function clear_list()
+  if not cleared then
+    local ok, t = pcall(rex.json.decode, C.slurp(CLEARED) or "{}")
+    cleared = {}
+    for k, v in pairs(ok and type(t) == "table" and t or {}) do
+      if type(v) == "table" and tonumber(v[1]) and tonumber(v[2]) and os.time() - v[2] < 9 * 86400 then cleared[k] = v end      -- jobs are listed for a week at most
+    end
+  end
+  return cleared
+end
+local function set_cleared(key, value)
+  clear_list()[key] = value
+  local f = io.open(CLEARED .. ".new", "w")
+  local ok = f and f:write(next(cleared) and rex.json.encode(cleared) or "{}")
+  if f then ok = f:close() and ok end
+  return ok and os.rename(CLEARED .. ".new", CLEARED)
+end
+
 local function rebuild(self)
   local items, by_job, cage_of = {}, {}, {}         -- by_job: Slurm jobs; cage_of: the corral session a job runs
   local function add(it) items[#items + 1] = it; return it end
@@ -421,11 +443,14 @@ local function rebuild(self)
       -- A session is started again and again under one name: its earlier runs are a note on the live one, not more jobs.
       -- Without a live one they are an ended session, listed with a like those.
       if was_cage and live[g.name] then live[g.name].earlier = g end
-      if not by_job[e.id] and (not was_cage or self.old) then
-        local alarm = n > 0 and not fixed and not was_cage
+      local ck = name .. "\t" .. g.name
+      local c = clear_list()[ck]
+      local gone = c and g["end"] <= c[1]
+      if not by_job[e.id] and (not (was_cage or gone) or self.old) then
+        local alarm = n > 0 and not fixed and not was_cage and not gone
         local runs = g.ok + g.cancelled + n
         by_job[e.id] = add{ kind = "job", key = "job " .. e.id, icon = U.job_icon(e.state), st = n > 0 and S.warn or g.ok > 0 and S.good or S.dim,
-          name = g.name .. (runs > 1 and " ×" .. runs or ""), right = (alarm and (BAD[e.state] or e.state:lower()) .. " " or "") .. C.ago(e["end"]), rank = alarm and 1 or 4, at = e["end"], project = name, failed = alarm, over = e, group = g, job = e.id, runs = cage_of[e.id], ran_cage = was_cage and true }
+          name = g.name .. (runs > 1 and " ×" .. runs or ""), right = (alarm and (BAD[e.state] or e.state:lower()) .. " " or "") .. C.ago(e["end"]), rank = alarm and 1 or 4, at = e["end"], project = name, failed = alarm, over = e, group = g, job = e.id, runs = cage_of[e.id], ran_cage = was_cage and true, clear = ck, cleared = gone }
       end
     end
   end
@@ -1262,7 +1287,7 @@ end
 
 local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" },
-  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "a", "also ended corral sessions and their jobs" },
+  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished or failed job; u brings it back" }, { "a", "also cleared jobs and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
@@ -1314,6 +1339,7 @@ local function draw(self, f)
   local keys = { { "enter", enter } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
+  if it and it.over then keys[#keys + 1] = { "c", it.cleared and "bring back" or "clear" } end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
   if it and #tabs_of(it) > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
   for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "next waiting" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
@@ -1359,6 +1385,7 @@ local function draw_right(view, f)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
+  if it and it.over then keys[#keys + 1] = { "c", it.cleared and "bring back" or "clear" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
   show_keys(foot, 1, "", unpack(keys))
 end
@@ -1849,6 +1876,28 @@ local function next_need(self)
   if #all == 0 then self.msg = "nothing is waiting for you" .. ((self.only or self.filter ~= "") and " in this part of the list" or "") else select_item(self, all[at % #all + 1].key) end
 end
 
+local function clear_job(self, it)
+  if not it.over then self.msg = "c clears a finished job from the list; this is not one"; return end
+  local ok = set_cleared(it.clear, not it.cleared and { it.group["end"], os.time() } or nil)
+  rebuild(self)
+  self.msg = it.cleared and "back in the list" or "cleared " .. clean(it.group.name) .. "; u brings it back"
+  if not ok then self.msg = self.msg .. " (could not be saved: it lasts until Rex restarts)" end
+end
+local function unclear(self)                         -- the one cleared last, of those that would still be listed
+  local key, at
+  for name, p in pairs(self.ended or {}) do
+    for _, g in ipairs(p.ended or {}) do
+      local c = clear_list()[name .. "\t" .. g.name]
+      if c and g["end"] <= c[1] and (not at or c[2] >= at) then key, at = name .. "\t" .. g.name, c[2] end
+    end
+  end
+  if not key then self.msg = "no cleared job to bring back"; return end
+  set_cleared(key, nil)
+  rebuild(self)
+  self.msg = "back in the list: " .. clean(key:match("\t(.*)"))
+  for _, it in ipairs(self.items) do if it.clear == key then select_item(self, it.key) end end
+end
+
 local function next_project(self)
   local at = 0
   for i, p in ipairs(PROJECTS) do if p.name == self.only then at = i end end
@@ -1986,6 +2035,8 @@ local function key(self, ev)
   elseif k == "p" then next_project(self); rebuild(self)
   elseif k == "g" then self.by_project = not self.by_project; self.state.by_project = self.by_project; self.top = 0; rebuild(self)
   elseif k == "e" then self.state.emojis = not self.state.emojis; rebuild(self)
+  elseif k == "c" and it then clear_job(self, it)
+  elseif k == "u" then unclear(self)
   elseif k == "a" then self.old = not self.old; rebuild(self)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = "refreshing..."
   elseif k == "enter" and it then open_item(self, it)

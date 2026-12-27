@@ -1,6 +1,6 @@
 -- The blocks as entries of Rex's command palette (search "block"). Loaded by ../init.lua itself, not by the plugin:
 -- an action can only be defined while the configuration loads. Also: rex do block_files
--- Each opens to the right of the pane you are in.
+-- Each opens to the right of the pane you are in; the dashboard (../ide) is two panes wide and gets a window of its own.
 
 local function split(ctx, flavor, options)
   if not ctx.block_id then error("no pane to open it beside", 0) end
@@ -41,3 +41,15 @@ for _, a in ipairs{
     end,
   }
 end
+
+rex.action{
+  name = "block_dashboard",
+  title = "Open Block: Dashboard",
+  description = "Jobs, corral, agents and pull requests on one screen, in a new window",
+  keywords = "rex block open new ide cluster slurm corral agents pull requests overview",
+  run = function(ctx)
+    if not ctx.session_id then error("no session to open it in", 0) end
+    local ok, err = rex.call("session.new_window", { session_id = ctx.session_id, window_label = "dashboard", layout = { block = { flavor = "com.loulou.ide.list" } } })
+    if not ok then error(tostring(err), 0) end
+  end,
+}
