@@ -119,8 +119,9 @@ def title_of(path, home, titles):
             f.seek(max(size, end - MOST))
             data = f.read(MOST)
             cut = data.rfind(b"\n") + 1
-            for m in re.finditer(rb'[^\n]*"type":"(?:ai|custom)-title"[^\n]*\n', data[:cut]):
-                o = parsed(m.group())
+            # the marker first and then the line around it: a pattern for the whole line takes forever on one with a picture in it
+            for m in re.finditer(rb'"type":"(?:ai|custom)-title"', data[:cut]):
+                o = parsed(data[data.rfind(b"\n", 0, m.start()) + 1:data.find(b"\n", m.end())])
                 if o:
                     found = o.get("customTitle") or o.get("aiTitle") or found
             titles[path] = [f.tell() - len(data) + cut, found if isinstance(found, str) else None]
@@ -232,6 +233,9 @@ def read(lines, out):
         o = parsed(line) if WANTED.search(line) else None
         if not o or o.get("isSidechain"):
             continue
+        for k, name in (("cwd", "cwd"), ("gitBranch", "branch")):      # where it worked at that moment
+            if isinstance(o.get(k), str):
+                out[name] = o[k][:300]
         kind, message = o.get("type"), o.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if kind == "system" and o.get("subtype") == "away_summary" and isinstance(o.get("content"), str):

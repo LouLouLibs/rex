@@ -179,10 +179,29 @@ local function project_named(folder)                 -- corral ls gives only the
 end
 local function project_session(label) for _, p in ipairs(PROJECTS) do if p.session == label then return p.name end end end
 
-local function load_jobs(self)
+-- Slurm can stop answering for hours. Then only the short squeue below is tried, less and less often, and all else that
+-- needs Slurm waits for it: a crowd of commands that hang helps nobody. self.slurm: true, false, or nil before the first answer.
+local SILENT = "Slurm is not answering"
+local function slurm_said(self, err)
+  if err then
+    local o = self.out or { since = os.time(), wait = 15 }
+    if not o.asked then o.wait = math.min(o.wait * 2, 300) end      -- a try you asked for does not make the wait longer
+    o.next, o.asked = os.time() + o.wait, nil
+    self.slurm, self.out = false, o
+  elseif not self.slurm then
+    local back = self.out ~= nil
+    self.slurm, self.out = true, nil
+    self.load_slurm(self, back)
+  end
+end
+local function load_jobs(self, force)
+  if self.out and os.time() < self.out.next then
+    if not force then return end
+    self.out.asked = true
+  end
   start(self, "jobs", { "squeue", "--me", "--all", "-h", "-o", "%i\t%A\t%T\t%M\t%L\t%C\t%m\t%r\t%N\t%P\t%k\t%Z\t%j" }, function(out, err)
     self.errs.jobs = err
-    if not out then return end
+    if not out then return slurm_said(self, err) end
     local jobs = {}
     for line in out:gmatch("[^\n]+") do
       local f = {}
@@ -193,10 +212,12 @@ local function load_jobs(self)
       end
     end
     self.jobs, self.jobs_at = jobs, os.time()
+    slurm_said(self)
   end)
 end
 
 local function load_mem(self)
+  if not self.slurm then return end
   local ids = {}
   for _, j in ipairs(self.jobs or {}) do if j.state == "RUNNING" then ids[#ids + 1] = j.id end end
   if #ids == 0 then return end
@@ -209,7 +230,8 @@ local function load_mem(self)
 end
 
 local COLS = { "BACKEND", "PROJECT", "SESSION", "STATE", "JOB/WHERE", "LEFT", "ELAPSED", "CPUS", "MEM" }
-local function load_cages(self)
+local function load_cages(self)                       -- corral asks Slurm as well
+  if not self.slurm then return end
   start(self, "cages", { CORRAL, "ls", "--all", "--plain" }, function(out, err)
     self.errs.cages = err
     if not out then return end
@@ -289,7 +311,7 @@ local function load_panes(self)
   start(self, "panes", { "sh", "-c", PANES, "sh", C.HOME .. "/.config/rex/ide/panes.lua" }, function(out, err)
     self.errs.panes = err
     if not out then return end
-    local tty, job, panes = {}, {}, {}
+    local tty, job, panes, places = {}, {}, {}, {}
     for line in out:gmatch("[^\n]+") do
       local pid, t, args = line:match("^%s*(%d+)%s+(%S+)%s+(.*)$")
       if pid then
@@ -301,14 +323,42 @@ local function load_panes(self)
     for line in out:gmatch("[^\n]+") do
       local ok, b = false, nil
       if line:sub(1, 1) == "{" then ok, b = pcall(rex.json.decode, line) end
+      if ok and b.tab_n then places[b.id] = b end
       local j = ok and b.pid and job[tty[("%d"):format(b.pid)] or ""]
       if j then panes[j] = panes[j] or {}; table.insert(panes[j], b) end
     end
-    self.panes = panes
+    self.panes, self.places = panes, places
   end)
 end
-local function load_held(self) approve.load(self, function() self.errs.held = self.held_err end) end
+-- What an agent is called: your Rex session and tab, not the title it gives itself, which says what it does at the moment but
+-- not for which project. Returns the name in the list, below its session, and the full one. Sets where it goes in the list.
+local function name_agents(self)
+  local tabs, res = {}, {}
+  for _, a in ipairs(self.agents or {}) do
+    local p = self.places and self.places[a.id]
+    if p then tabs[p.window_id] = tabs[p.window_id] or {}; table.insert(tabs[p.window_id], p) end
+  end
+  for _, a in ipairs(self.agents or {}) do
+    local p, session = self.places and self.places[a.id], clean(a.where)
+    if not p then res[a.id] = { short = clean(a.name), full = session .. " › " .. clean(a.name), at = { 1e9, 0, 0, 0 } }      -- just started
+    else
+      local tab, all, place = clean(p.tab), tabs[p.window_id], ""
+      if #all == 2 and p.x and all[1].x and all[2].x then
+        local o = all[1] == p and all[2] or all[1]
+        place = p.x < o.x and ", left" or p.x > o.x and ", right" or p.y < o.y and ", top" or ", bottom"
+      elseif #all > 1 then
+        table.sort(all, function(c, d) return c.id < d.id end)
+        for i, o in ipairs(all) do if o == p then place = ", " .. i end end
+      end
+      local short = (tab ~= "" and tab or "tab " .. ("%d"):format(p.tab_n)) .. place
+      res[a.id] = { short = short, full = tab == session and short or session .. " › " .. short, hint = tab == "" and clean(a.name) or nil, at = { p.session_n, p.tab_n, p.y or 0, p.x or 0 } }
+    end
+  end
+  return res
+end
+local function load_held(self) return self.slurm and approve.load(self, function() self.errs.held = self.held_err end) end
 local function load_scan(self, kind, force)
+  if kind == "jobs" and not self.slurm then return end
   local list = {}
   for _, p in ipairs(PROJECTS) do list[#list + 1] = { name = p.name, paths = p.paths, skip = p.skip and #p.skip > 0 and p.skip or nil } end
   if #list == 0 then return end
@@ -343,6 +393,7 @@ local function in_the_way(a)
 end
 -- Your place in the queue: { jobs, proj = where a new job would land, share, usage, rank, users, weights }, from queue.py.
 local function load_prio(self)
+  if not self.slurm then return end
   start(self, "prio", { "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/queue.py", C.USER }, function(out, err)
     local ok, d = pcall(rex.json.decode, out or "")
     ok = ok and type(d) == "table" and type(d.jobs) == "table" and type(d.proj) == "table"
@@ -355,6 +406,7 @@ local function load_prio(self)
 end
 -- Running jobs that do nothing any more, from job.py: job -> { since, wrote = when its log was last written to }.
 local function load_stalled(self)
+  if not self.slurm then return end
   start(self, "stalled", { "nice", "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/job.py", "stalled", HOST_JOB or "" }, function(out, err)
     local ok, d = pcall(rex.json.decode, out or "")
     ok = ok and type(d) == "table"
@@ -376,9 +428,15 @@ local function start_text(s)
   return t > os.time() and "in " .. hm(t - os.time()) or "now"
 end
 
+local function load_slurm(self, back, force)          -- back: after a time without answers
+  load_prio(self); load_cages(self); load_held(self); load_scan(self, "jobs", force)
+  if not back then return end
+  load_mem(self); load_stalled(self)
+  for _, s in pairs(self.cache) do if s.err then s.at = nil end end      -- the open details try again at once
+end
 local function load_all(self, force)
-  self.load_alerts = load_alerts
-  load_jobs(self); load_prio(self); load_cages(self); load_agents(self); load_panes(self); load_held(self); load_scan(self, "jobs", force); load_scan(self, "prs", force)
+  self.load_alerts, self.load_slurm = load_alerts, load_slurm
+  load_jobs(self, true); load_slurm(self, false, force); load_agents(self); load_panes(self); load_scan(self, "prs", force)
 end
 
 -- The memory of the job that runs Rex, now, from its cgroup.
@@ -452,6 +510,7 @@ local function count_text(g)
   end
   local out = {}
   for i, word in ipairs{ "running", "queued", "finished" } do if n[i] > 0 then out[#out + 1] = n[i] .. " " .. word end end
+  if g.hidden then out[#out + 1] = g.hidden .. " hidden" end
   return #out > 0 and table.concat(out, " · ") or "0"
 end
 
@@ -551,17 +610,18 @@ local function rebuild(self)
         local alarm = n > 0 and not fixed and not was_cage and not gone
         local runs = g.ok + g.cancelled + n
         by_job[e.id] = add{ kind = "job", key = "job " .. e.id, icon = U.job_icon(e.state), st = n > 0 and S.warn or g.ok > 0 and S.good or S.dim,
-          name = g.name .. (runs > 1 and " ×" .. runs or ""), right = (alarm and (BAD[e.state] or e.state:lower()) .. " " or "") .. C.ago(e["end"]), rank = alarm and 1 or 4, at = e["end"], project = name, failed = alarm, over = e, group = g, job = e.id, runs = cage_of[e.id], ran_cage = was_cage and true, clear = ck, cleared = gone }
+          name = g.name .. (runs > 1 and " ×" .. runs or ""), right = (alarm and (BAD[e.state] or e.state:lower()) .. " " or "") .. C.ago(e["end"]), rank = alarm and 1 or 4, at = e["end"], project = name, failed = alarm, over = e, group = g, job = e.id, runs = cage_of[e.id], ran_cage = was_cage and true, clear = ck, cleared = gone, hide = self.state.hide_done and not alarm and not self.old }
       end
     end
   end
+  local called = name_agents(self)
   for _, a in ipairs(self.agents or {}) do
-    local ask = asks(self, a)
+    local ask, by = asks(self, a), called[a.id]
     local what = ask and "question" or a.what
     local wait, working = WAITS[what], what == "working"
     add{ kind = "agent", key = "agent " .. a.id, what = what, ask = ask, icon = wait and (what == "question" and I.ask or a.what == "auth" and I.key or I.hold) or working and I.run or a.what == "error" and I.fail or a.what == "done" and I.ok or I.idle,
-      st = ask and S.warn or wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = clean(a.name), right = C.ago(a.since), state = STATE[what] or what, project = project_session(a.where), agent = a, at = a.since,
-      rank = ask and 0.5 or wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and clean(a.name) .. " " .. wait .. (ask and ": " .. ask or a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
+      st = ask and S.warn or wait and S.danger or working and S.busy or a.what == "error" and S.warn or a.what == "done" and S.good or S.dim, name = by.full, short = by.short, hint = by.hint, place = by.at, session = clean(a.where), right = C.ago(a.since), state = STATE[what] or what, project = project_session(a.where), agent = a, at = a.since,
+      rank = ask and 0.5 or wait and 0 or a.what == "error" and 1 or working and 2 or a.what == "done" and 3 or 4, need = wait and by.full .. " " .. wait .. (ask and ": " .. ask or a.text ~= "" and ": " .. clean(a.text) or ""), need_at = wait and a.since }
   end
   for name, p in pairs(self.prs or {}) do
     for _, x in ipairs(p.open or {}) do
@@ -590,6 +650,11 @@ local function rebuild(self)
   for i, k in ipairs(KINDS) do order[k[1]] = i end
   table.sort(items, function(a, b)
     if a.kind ~= b.kind then return order[a.kind] < order[b.kind] end
+    if a.place then                                  -- agents: as the sessions and tabs are in Rex, so that none jumps around
+      for i = 1, 4 do if a.place[i] ~= b.place[i] then return a.place[i] < b.place[i] end end
+      if a.session ~= b.session then return a.session < b.session end
+      return a.key < b.key
+    end
     if a.rank ~= b.rank then return a.rank < b.rank end
     if (a.at or 0) ~= (b.at or 0) then return (a.at or 0) > (b.at or 0) end
     return a.key < b.key
@@ -604,13 +669,14 @@ local function rebuild(self)
   if self.by_project then for _, p in ipairs(PROJECTS) do group(p.name, p.name) end; group("", "Other")
   else for _, k in ipairs(KINDS) do group(k[1], k[2]) end end
   for _, it in ipairs(items) do
-    local text = (it.name .. " " .. (it.project or "") .. " " .. WORD[it.kind] .. " " .. (it.job or "")):lower()
+    local text = (it.name .. " " .. (it.agent and clean(it.agent.name) .. " " or "") .. (it.project or "") .. " " .. WORD[it.kind] .. " " .. (it.job or "")):lower()
     if (not self.only or it.project == self.only) and (want == "" or text:find(want, 1, true)) then
       local g = group(self.by_project and (it.project or "") or it.kind, "Other")
-      g.items[#g.items + 1] = it
+      if it.hide then g.hidden = (g.hidden or 0) + 1 else g.items[#g.items + 1] = it end
     end
   end
-  local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority, cage = self.errs.cages, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
+  local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority, cage = self.errs.cages or self.out and SILENT, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
+  local OLD = { job = self.errs.jobs, cage = ERR.cage, agent = self.errs.agents, pr = self.errs.prs }      -- so an empty list says nothing
   local LOADED = { job = self.jobs, cage = self.cages, agent = self.agents, pr = self.prs }
   self.rows = {}
   for id, g in pairs(seen) do g.id = id end
@@ -618,8 +684,19 @@ local function rebuild(self)
     if not self.by_project or #g.items > 0 then
       if #self.rows > 0 then self.rows[#self.rows + 1] = {} end
       self.rows[#self.rows + 1] = { head = g.title, n = count_text(g), err = not self.by_project and ERR[g.id] or nil }
-      for _, r in ipairs(as_tree(g.items)) do self.rows[#self.rows + 1] = r end
-      if #g.items == 0 then self.rows[#self.rows + 1] = { note = (LOADED[g.id] or ERR[g.id]) and "none" or "loading..." } end
+      local session
+      local rows, n = as_tree(g.items), {}
+      for _, r in ipairs(rows) do if r.it.agent then n[r.it.session] = (n[r.it.session] or 0) + 1 end end
+      for i, r in ipairs(rows) do
+        -- agents hang below their session, as jobs do below the one that sent them; one alone takes a single line
+        if r.it.agent and not self.by_project and n[r.it.session] > 1 then
+          if r.it.session ~= session then session = r.it.session; self.rows[#self.rows + 1] = { sub = session } end
+          local below = rows[i + 1]
+          r.short, r.tree = true, below and below.it.session == session and "├─ " or "└─ "
+        end
+        self.rows[#self.rows + 1] = r
+      end
+      if #g.items == 0 then self.rows[#self.rows + 1] = { note = OLD[g.id] and "not known" .. (self.out and (g.id == "job" or g.id == "cage") and ", Slurm is silent" or "") or LOADED[g.id] and "none" or "loading..." } end
     end
   end
   -- stay on the same item; if it is gone, on the one now in its place
@@ -637,12 +714,30 @@ local function rebuild(self)
 end
 
 
+-- The corral session an agent works in, by its pane, and the open pull request of the branch it is on.
+local function container_of(self, a)
+  for job, list in pairs(self.panes or {}) do for _, b in ipairs(list) do if b.id == a.id then return self.cage_of[job], job end end end
+end
+local function pr_of(self, it)
+  local k = know_of(self, it.agent)
+  local branch = k and k.branch
+  if not branch or branch == "" or branch == "HEAD" or branch == "main" or branch == "master" then return end
+  for _, x in ipairs(self.items) do if x.pr and x.project == it.project and x.pr.branch == branch then return x end end
+end
+
 -- What belongs with an item: first what it is directly tied to, then the rest of its project.
 local function related(self, it)
   local out, have = {}, { [it.key] = true }
   local function add(x, how) if x and not have[x.key] then have[x.key] = true; out[#out + 1] = { it = x, how = how } end end
   if it.runs then add(it.runs, "runs") end
   if it.cage then add(self.by_job[it.job or ""], "runs on") end
+  if it.agent then
+    add(pr_of(self, it), "its PR")
+    local cage, job = container_of(self, it.agent)
+    add(cage, "runs in")
+    if job then for _, x in ipairs(self.items) do if x.by == job then add(x, "sent from there") end end end
+  end
+  if it.pr then for _, x in ipairs(self.items) do if x.agent and pr_of(self, x) == it then add(x, "worked on by") end end end
   if it.by then add(self.cage_of[it.by], "sent by") end
   if it.kind == "cage" then for _, x in ipairs(self.items) do if x.by and x.by == it.job then add(x, "sent from here") end end end
   if it.project then
@@ -730,6 +825,8 @@ local function with_log(self, it, done)
   local path = self.logs[it.job] or it.over and it.over.log ~= "" and it.over.log
   if path then self.logs[it.job] = path; return done(path) end
   if self.log_wait[it.job] then table.insert(self.log_wait[it.job], done); return end
+  local ended = it.cage and not it.cage.live          -- Slurm has forgotten it; corral keeps the log next to its job id
+  if not ended and not self.slurm then return done(nil, SILENT) end
   self.log_wait[it.job] = { done }
   local function found(p, why)
     if p then self.logs[it.job] = p end
@@ -737,7 +834,6 @@ local function with_log(self, it, done)
     self.log_wait[it.job] = nil
     for _, d in ipairs(all) do d(p, why) end
   end
-  local ended = it.cage and not it.cage.live          -- Slurm has forgotten it; corral keeps the log next to its job id
   start(self, "log of " .. it.job, ended and { "sh", "-c", [[find "$1" -maxdepth 5 -name "job-$2.log" -path '*/apptainer/*' | head -n 1]], "sh", C.HOME .. "/.local/state/microvm", it.job }
     or { "scontrol", "show", "job", it.sid or it.job }, function(out, err)
     if not out then return found(nil, err) end
@@ -756,7 +852,7 @@ local function load_around(self, it, force)
     argv = { "failed", log:match("^(.*)/[^/]*$") or "", it.over.id, log }
   else return end
   local s = slot(self, it, "around")
-  if s.busy or not force and s.at and os.time() - s.at < (s.err and 15 or it.held and 60 or 600) then return end
+  if s.busy or not force and s.at and os.time() - s.at < (s.err and (self.out and 300 or 15) or it.held and 60 or 600) then return end
   s.busy = start(self, "around " .. it.key, { "nice", "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/job.py", unpack(argv) }, function(out, err)
     local ok, d = pcall(rex.json.decode, out or "")
     ok = ok and type(d) == "table"
@@ -784,6 +880,7 @@ local function load_view(self, it, force)
     self:redraw()
   end
   local function run(argv, use, limit)
+    if not it.pr and not self.slurm then return done(nil, SILENT) end      -- all others here ask Slurm
     s.busy = true
     if not start(self, "view " .. k, argv, function(out, err) if out then use(out) else done(nil, err) end end, limit) then s.busy = nil end
   end
@@ -1056,6 +1153,7 @@ local function draw_bar(self, f, at)
     if not known then tiles[i][3], tiles[i][4], tiles[i][5], tiles[i][6] = "…", "dim", "", nil end      -- not 0: not known yet
   end
 
+  if self.out then tiles[2][5], tiles[2][6] = "silent since " .. os.date("%H:%M", self.out.since), "warn" end
   local q = self.prio
   if q and q.share then table.insert(tiles, 3, { "🏅", "Priority", q.rank and ("#%d of %d"):format(q.rank, q.users) or "?", share_color(q.share), ("fairshare %.3f"):format(q.share) }) end
 
@@ -1098,8 +1196,13 @@ local function draw_bar(self, f, at)
       f:print(x2, y, on(back)(fit(first.need .. (need > 1 and ("   (+%d more)"):format(need - 1) or ""), f.width - x2 - 2)))
     else
       local bad = {}
-      for k, e in pairs(self.errs) do bad[#bad + 1] = k .. ": " .. e end
+      local o, by_slurm = self.out, { jobs = true, cages = true, priority = true, ended = true, held = true, ["stalled jobs"] = true }
+      for k, e in pairs(self.errs) do if not (o and by_slurm[k]) then bad[#bad + 1] = k .. ": " .. e end end
       table.sort(bad)
+      if o then
+        local left = o.next - os.time()
+        table.insert(bad, 1, SILENT .. (" since %s; "):format(os.date("%H:%M", o.since)) .. ((self.jobs_running or {}).jobs and "trying now" or "next try in " .. (left >= 60 and math.ceil(left / 60) .. "m" or math.max(left, 1) .. "s") .. ", r tries now"))
+      end
       f:print(3, y, on(BAR, HEX.warn)(fit("⚠ " .. table.concat(bad, " · "), f.width - 4)))
     end
   end
@@ -1115,7 +1218,7 @@ local function draw_list(self, f, at)
   end
   local h, n = f.height, #self.rows
   local top = self.top or 0
-  if self.cur - 2 < top then top = self.cur - 2 end      -- keep the heading in view
+  if self.cur - 3 < top then top = self.cur - 3 end      -- keep the heading in view
   if self.cur > top + h then top = self.cur - h end
   self.top = math.max(0, math.min(top, n - h))
   for y = 1, math.min(h, n - self.top) do
@@ -1123,6 +1226,7 @@ local function draw_list(self, f, at)
     if r.head then
       local x = f:print(2, y, S.label(fit(r.head, f.width - 6)))
       f:print(x + 2, y, r.err and S.warn("⚠") or S.dim(tostring(r.n)))
+    elseif r.sub then f:print(3, y, S.dim(fit(r.sub, f.width - 4)))
     elseif r.note then f:print(4, y, S.dim(r.note))
     elseif r.it then
       local it, sel = r.it, self.top + y == self.cur
@@ -1138,8 +1242,9 @@ local function draw_list(self, f, at)
       local state = it.state and f.width >= 50 and it.state
       local note = it.note and f.width >= 44 and it.note      -- beside the time left, not in its place
       local room = f.width - x - (state and 18 or width(right) + 1) - (note and width(note) + 2 or 0)
-      local name = fit(it.name, room)
+      local name = fit(r.short and it.short or it.name, room)
       f:print(x, y, sel and on(SEL, it.need and HEX_OF[need_style(it)] or "#ffffff", true)(name) or it.need and need_style(it)(name) or it.rank >= 4 and not it.failed and S.dim(name) or S.plain(name))
+      if it.hint and room - width(name) > 6 then f:print(x + width(name) + 2, y, (bg and on(bg, HEX.dim) or S.dim)(fit(it.hint, room - width(name) - 2))) end
       if state then f:print(f.width - 17, y, on(bg or "", it.need and HEX_OF[need_style(it)] or not sel and HEX.dim or nil)(fit(state, 10))) end
       if note then f:print(f.width - width(right) - width(note) - 2, y, on(bg or "", HEX.warn, true)(note)) end
       f:print(f.width - width(right), y, (it.soon and on(bg or "", HEX.warn, true) or bg and on(bg) or S.dim)(right))
@@ -1210,7 +1315,7 @@ local function changed_lines(self, it)
   return out
 end
 
-local function facts(self, it, f)                  -- up to three lines under the title; returns how many
+local function facts(self, it, f)                  -- a few lines under the title; returns how many
   local y = 2
   local function line(...) y = y + 1; put(f, 2, y - 1, { ... }) end
   local j = it.slurm
@@ -1254,14 +1359,22 @@ local function facts(self, it, f)                  -- up to three lines under th
     if e and e.found then for i = 1, math.min(2, #e.lines) do line({ clean(e.lines[i]), i == 1 and S.warn or S.dim }) end end
   elseif it.agent then
     local a = it.agent
-    line({ it.ask and "stopped on a question" or WAITS[a.what] or a.what, it.st }, { " for " .. C.ago(a.since) .. (a.tasks > 0 and (", +%d in the background"):format(a.tasks) or "") }, { "  ·  " .. clean(a.app) .. "  ·  session " .. clean(a.where), S.dim })
+    line({ it.ask and "stopped on a question" or WAITS[a.what] or a.what, it.st }, { " for " .. C.ago(a.since) .. (a.tasks > 0 and (", +%d in the background"):format(a.tasks) or "") }, { "  ·  " .. clean(a.app) .. "  ·  \"" .. clean(a.name) .. "\"", S.dim })
     if it.ask then line({ it.ask, S.warn }) elseif a.text ~= "" then line({ clean(a.text), it.need and S.danger or S.plain }) end
     local k = tab_of(self, it) ~= "about" and know_of(self, a)      -- the About tab has all of it
-    local word, text = "recap", k and k.recap and recap_text(k)
-    if k and not text and k.prompt then word, text = "you", clean(k.prompt) end
-    if text then
-      local rows = U.wrap(text, f.width - 10)
-      for i = 1, math.min(2, #rows) do line({ i == 1 and ("%-7s"):format(word) or "       ", S.dim }, { rows[i] .. (i == 2 and rows[3] and " …" or "") }) end
+    local function part(word, text, most)
+      if #text > 900 then text = text:sub(1, 900):gsub("[\192-\255][\128-\191]*$", "") end      -- wrapped at every draw; more never fits
+      local rows = U.wrap(text, f.width - 13)
+      for i = 1, math.min(most, #rows) do line({ i == 1 and ("%-10s"):format(word) or "          ", S.dim }, { rows[i] .. (i == most and rows[most + 1] and " …" or "") }) end
+    end
+    local low = f.height < 30                        -- a low pane keeps its rows for the screen
+    if k and k.prompt then part("you" .. ((k.prompt_at or 0) > 0 and " " .. C.ago(k.prompt_at):gsub("^(%d+h)%d+m$", "%1") or ""), clean(k.prompt), (k.recap or low) and 1 or 2) end
+    if k and k.recap and not (low and k.prompt) then part("recap", recap_text(k), 2) end
+    k = know_of(self, a)
+    if k and k.cwd and not low then
+      local pr = pr_of(self, it)
+      line({ ("%-10s"):format("in"), S.dim }, { clean(k.cwd):match("[^/]+/?$") or "/" }, { k.branch and k.branch ~= "" and k.branch ~= "HEAD" and "  ·  " .. clean(k.branch) or "", S.dim },
+        { pr and "  ·  PR #" .. pr.pr.number or "", pr and pr.need and S.danger or S.busy })
     end
   elseif it.pr then
     local x, d = it.pr, (slot(self, it, "text")).pr
@@ -1337,7 +1450,7 @@ local function draw_view(self, f, at)
   local it = current(self)
   if not it then f:print(2, 1, S.dim("Nothing selected.")); return end
   local what = { job = "job", cage = "corral session", agent = "agent", pr = "pull request" }
-  local tail = what[it.kind] .. (it.project and "  ·  " .. it.project or "")
+  local tail = what[it.kind] .. (it.project and it.project ~= it.session and "  ·  " .. it.project or "")
   f:print(1, 1, S.key("▌"))
   local x = it.emoji and draw_icon(f, 3, 1, it) + 1 or 2
   x = f:print(x, 1, S.title(fit(it.name, f.width - width(tail) - x - 2)))
@@ -1372,7 +1485,7 @@ local function draw_view(self, f, at)
       spot(at, 1, f.height - n + i, f.width, f.height - n + i, function() go_to(self, r.it.key) end)
       local x = foot:print(2, i + 1, S.key(i .. " "))
       draw_icon(foot, x, i + 1, r.it)
-      x = foot:print(x + 3, i + 1, S.dim(fit(("%-7s"):format(r.how), 15) .. " "))
+      x = foot:print(x + 3, i + 1, S.dim(fit(("%-7s"):format(r.how), 16) .. " "))
       local right = r.it.right or ""
       foot:print(x, i + 1, (r.it.need and need_style(r.it) or S.plain)(fit(r.it.name, foot.width - x - width(right) - 2)))
       foot:print(foot.width - width(right), i + 1, S.dim(right))
@@ -1486,7 +1599,7 @@ end
 
 local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" },
-  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "a", "also cleared jobs and ended corral sessions" },
+  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "also cleared and hidden jobs, and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
@@ -1543,6 +1656,7 @@ local function draw(self, f)
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
+  if it and it.over then keys[#keys + 1] = { "C", self.state.hide_done and "show finished" or "hide finished" } end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
   if it and #tabs_of(it) > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
   for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "next waiting" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
@@ -1590,6 +1704,7 @@ local function draw_right(view, f)
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
+  if it and it.over then keys[#keys + 1] = { "C", self.state.hide_done and "show finished" or "hide finished" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
   show_keys(foot, 1, "", unpack(keys))
 end
@@ -1876,7 +1991,7 @@ local function answer(self, it, q, n)
     return { { text = tostring(n) } }
   end)
   self.answering = nil
-  self.msg = ok and ("answered %s: %d. %s"):format(clean(it.agent.name), n, clean(q.options[n])) or "nothing sent: " .. why
+  self.msg = ok and ("answered %s: %d. %s"):format(it.name, n, clean(q.options[n])) or "nothing sent: " .. why
 end
 
 -- A message is written in a floating box (rex-say) over the bottom of the window; the agent's screen stays in view above
@@ -1912,11 +2027,11 @@ local function message(self, it, before, last, draft)
   local box = draft and BOX + 5 or BOX
   local h = math.max(0.2, math.min(0.6, box / rows))
   local dir = ("/tmp/rex-cluster-%s/say-%s-%d"):format(C.USER, self.id:match("[^:]*$"), os.time())
-  local about = (WAITS[a.what] or a.what) .. " for " .. C.ago(a.since) .. (it.project and "  ·  " .. it.project or "") .. "  ·  session " .. clean(a.where)
+  local about = (WAITS[a.what] or a.what) .. " for " .. C.ago(a.since) .. "  ·  \"" .. clean(a.name) .. "\""
   local file = dir:gsub("say%-", "about-", 1)      -- what it shows: anyone on this machine can read a command line
   local f = io.open(file, "w")
   if not f then self.msg = "could not write to /tmp"; return end
-  f:write(table.concat({ clean(a.name), about, it.ask or clean(a.text), draft or "" }, "\n")); f:close()
+  f:write(table.concat({ it.name, about, it.ask or clean(a.text), draft or "" }, "\n")); f:close()
   local argv = { unpack(SAY) }
   argv[#argv + 1], argv[#argv + 2] = dir, file
   local made
@@ -1925,7 +2040,7 @@ local function message(self, it, before, last, draft)
   if not made then self.msg = "could not open the message box: " .. tostring(err); return end
   C.hand_over(sid, made)
   self.state.saying = { dir = dir, at = os.time(), who = before, last = a.what ~= "working" and last or nil, block = made.block_ids and made.block_ids[1], rows = rows >= 24 and box or 0,
-    agent = { id = a.id, session_id = a.session_id, app = a.app, name = a.name } }
+    agent = { id = a.id, session_id = a.session_id, app = a.app, name = it.name } }
   self.scroll = 0
 end
 
@@ -1960,7 +2075,7 @@ local function talk(self, it)
   if q and since == "" then self.msg = "Rex does not say that it waits for this answer; enter goes to its pane"; return end
   if q then
     q.who, q.since = who, since
-    local m = { key = it.key, cur = 0, ask = q, title = "Answer " .. clean(it.agent.name) }
+    local m = { key = it.key, cur = 0, ask = q, title = "Answer " .. it.name }
     for i, t in ipairs(q.options) do
       if t:match("^Type something") or t:match("^Chat about") then m[i] = { t, "in its pane", function(it) jump(self, it.agent) end, anyway = true }
       else m[i] = { t, nil, function(it) answer(self, it, q, i) end } end
@@ -2000,10 +2115,10 @@ local function draft_of(self, it, boxed)
 end
 local function hand(self, it, to, boxed)
   local vt, who, _, last = screen_of(self, to.agent)
-  if not vt then self.msg = "cannot write to " .. clean(to.agent.name) .. ": " .. who; return end
-  if question_on(vt, to.agent.app or "") then self.msg = clean(to.agent.name) .. " is asking something; answer that first"; return end
+  if not vt then self.msg = "cannot write to " .. to.name .. ": " .. who; return end
+  if question_on(vt, to.agent.app or "") then self.msg = to.name .. " is asking something; answer that first"; return end
   local fine, no = box_on(vt, to.agent.app or "")
-  if not fine then self.msg = clean(to.agent.name) .. ": " .. no; return end
+  if not fine then self.msg = to.name .. ": " .. no; return end
   message(self, to, who, last, draft_of(self, it, boxed))
 end
 local function hand_over(self, it)
@@ -2027,7 +2142,7 @@ end
 -- enter: straight there when there is one thing to do, otherwise a choice on the right side: { label, more, what to do }
 local function open_item(self, it)
   if it.held then
-    if self.errs.held then self.msg = "the jobs waiting for approval could not be read; try again in a moment"; return end
+    if self.errs.held or not self.slurm then self.msg = "the jobs waiting for approval could not be read; try again in a moment"; return end
     if not (C.slurp(it.held.dir .. "/approval") or ""):match("^pending%s") then self.msg = "this job is no longer waiting for approval"; load_held(self); load_jobs(self); return end
     local sid = C.attach(self)
     local list = sid and rex.call("session.list_blocks", { session_id = sid })
@@ -2147,14 +2262,16 @@ local function unclear(self)                         -- the one cleared last, of
   end
   if back then
     set_cleared(key, nil); rebuild(self)
-    self.msg = "asks again: " .. clean(back.name)
+    self.msg = "asks again: " .. (name_agents(self)[back.id] or {}).full
     return select_item(self, "agent " .. back.id)
   end
   if not key then self.msg = "nothing cleared to bring back"; return end
   set_cleared(key, nil)
   rebuild(self)
   self.msg = "back in the list: " .. clean(key:match("\t(.*)"))
-  for _, it in ipairs(self.items) do if it.clear == key then select_item(self, it.key) end end
+  for _, it in ipairs(self.items) do
+    if it.clear == key and not select_item(self, it.key) and it.hide then self.msg = "not cleared any more, but C still hides it: " .. clean(it.group.name) end
+  end
 end
 
 local function next_project(self)
@@ -2301,9 +2418,14 @@ local function key(self, ev)
   elseif k == "g" then self.by_project = not self.by_project; self.state.by_project = self.by_project; self.top = 0; rebuild(self)
   elseif k == "e" then self.state.emojis = not self.state.emojis; rebuild(self)
   elseif k == "c" and it then clear_job(self, it)
+  elseif k == "C" then                               -- those that failed stay: they want a look
+    self.state.hide_done = not self.state.hide_done
+    if self.state.hide_done then self.old = false end
+    rebuild(self)
+    self.msg = self.state.hide_done and "finished jobs are hidden, also new ones; failed ones stay. C shows them again" or "finished jobs are shown"
   elseif k == "u" then unclear(self)
   elseif k == "a" then self.old = not self.old; rebuild(self)
-  elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = "refreshing..."
+  elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = self.out and "asking Slurm again..." or "refreshing..."
   elseif k == "enter" and it then open_item(self, it)
   elseif k == "o" and it and it.pr then browser(self, it)
   elseif k == "d" and it and it.pr then gh_dash(self, it)
