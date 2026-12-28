@@ -13,6 +13,7 @@
 
 local C = require("cluster.common")
 local U = require("cluster.ui")
+local RE = require("ide.restart")
 local I = U.ICON
 -- approve.lua also declares the approval block, which the cluster plugin already provides: only take its functions.
 local approve
@@ -378,6 +379,7 @@ local function load_panes(self)
       if j then panes[j] = panes[j] or {}; table.insert(panes[j], b) end
     end
     self.panes, self.places = panes, places
+    RE.remember(self, know_of)
   end)
 end
 -- What an agent is called: your Rex session and tab, not the title it gives itself, which says what it does at the moment but
@@ -479,7 +481,7 @@ local function start_text(s)
 end
 
 local function load_slurm(self, back, force)          -- back: after a time without answers
-  load_prio(self); load_cages(self); load_held(self); load_scan(self, "jobs", force)
+  load_prio(self); load_cages(self); load_held(self); RE.load(self, start, CORRAL); load_scan(self, "jobs", force)
   if not back then return end
   load_mem(self); load_stalled(self)
   for _, s in pairs(self.cache) do if s.err then s.at = nil end end      -- the open details try again at once
@@ -620,6 +622,23 @@ end
 -- alone takes a single line. A folded family is one line too: it looks like its most urgent member, and that is the one the
 -- keys and the details are about, unless you were on another of them.
 local FOLD = {}                                        -- lists that fold: see FOLD.set
+-- The family the cursor is in: its own when it has one, or else the one around it. Returns its key, whether it is open, and the
+-- item the cursor goes to when it folds.
+function FOLD.at(self)
+  local r = self.rows[self.cur]
+  if not r or not r.it then return nil end
+  if r.key then return r.key, not r.n end
+  if not r.tree then return nil end
+  for j = self.cur - 1, 1, -1 do
+    local q = self.rows[j]
+    if q.head then return nil end
+    if q.key and (q.sub or r.it.by and q.it and q.it.job == r.it.by) then return q.key, true, q.it end
+  end
+end
+function FOLD.hint(self, keys)                         -- for the line with the keys
+  local key, open = FOLD.at(self)
+  if key and self.filter == "" then table.insert(keys, 2, { "space", open and "fold" or "unfold" }) end
+end
 function FOLD.families(self, rows, folded)
   local function name_of(it) return it.agent and it.session or it.cage and it.cage.PROJECT end
   local fams, order, out = {}, {}, {}
@@ -657,12 +676,12 @@ local function rebuild(self)
 
   local held = {}
   for _, h in ipairs(self.held or {}) do held[h.job] = h end
-  for _, r in ipairs(self.cages or {}) do
-    if r.live or self.old then
+  for _, r in ipairs(RE.rows(self, clear_list())) do
+    if r.live or r.lately or self.old then
       local run = r.STATE == "RUNNING"
       local it = add{ kind = "cage", key = "cage " .. (r.job or r.PROJECT .. r.SESSION), icon = r.live and U.job_icon(r.STATE) or I.idle, st = run and S.busy or S.dim,
-        name = (r.SESSION ~= "-" and r.PROJECT .. " · " .. r.SESSION or r.PROJECT), short = r.SESSION ~= "-" and r.SESSION or "main", right = r.live and hm(seconds(r.LEFT)) .. " left" or "ended", project = project_named(r.PROJECT),
-        rank = r.live and 2 or 5, cage = r, job = r.job }
+        name = (r.SESSION ~= "-" and r.PROJECT .. " · " .. r.SESSION or r.PROJECT), short = r.SESSION ~= "-" and r.SESSION or "main", right = r.live and hm(seconds(r.LEFT)) .. " left" or r.rec and RE.right(self, r) or "ended", at = r.ended, project = project_named(r.PROJECT),
+        rank = r.live and 2 or r.lately and 3 or 5, cage = r, job = r.job }
       if r.job then cage_of[r.job] = it end
     end
   end
@@ -1433,9 +1452,9 @@ local function facts(self, it, f)                  -- a few lines under the titl
   if it.cage then
     local n, sent = #(self.panes and self.panes[it.job or ""] or {}), 0
     for _, x in ipairs(self.items) do if x.by and x.by == it.job then sent = sent + 1 end end
-    line({ it.cage.live and (it.cage.STATE == "RUNNING" and "open" or it.cage.STATE:lower()) or "ended", it.st },
+    line({ it.cage.live and (it.cage.STATE == "RUNNING" and "open" or it.cage.STATE:lower()) or it.cage.rec and "ended " .. C.ago(it.cage.ended) .. " ago" .. (it.cage.rec.why and ": " .. it.cage.rec.why or "") or "ended", it.st },
       { it.cage.live and "  ·  " .. n .. " shell" .. (n == 1 and "" or "s") .. " in Rex" .. (sent > 0 and "  ·  " .. sent .. " job" .. (sent == 1 and "" or "s") .. " sent" or "") or "" },
-      { "  ·  runs on job " .. (it.job or "?") .. (j and j.node ~= "" and " on " .. j.node or ""), S.dim })
+      { (it.cage.live and "  ·  runs on job " or "  ·  was job ") .. (it.job or "?") .. (j and j.node ~= "" and " on " .. j.node or ""), S.dim })
   elseif j then
     line({ j.state:lower(), it.st }, { j.node ~= "" and " on " .. j.node or j.why ~= "None" and " (" .. j.why .. ")" or "" }, { "  ·  " .. j.cpus .. " CPU  ·  " .. j.mem .. "  ·  " .. j.part .. "  ·  job " .. j.id, S.dim })
     if it.stalled then
@@ -1652,7 +1671,16 @@ local function draw_view(self, f, at)
       body:print(body.width - width(more), i, S.dim(more))
       body:print(at, i, fit(pane_name(self, b), body.width - at - width(more) - 2))
     end
-    if it.cage.STATE == "RUNNING" then
+    if it.cage.rec and not it.cage.live then
+      local y2 = 3
+      for _, l in ipairs(RE.facts(self, it, PROJECTS)) do
+        for i, t in ipairs(U.wrap(clean(l[2]), body.width - 13)) do
+          if y2 <= body.height and l[2] ~= "" then put(body, 2, y2, { { ("%-10s"):format(i == 1 and l[1] or ""), S.dim }, { t } }); y2 = y2 + 1 end
+        end
+      end
+      if y2 + 1 <= body.height then put(body, 2, y2 + 1, { { "R", S.key }, { " start it again    ", S.dim }, { "c", S.key }, { " take it off the list", S.dim } }) end
+    end
+    if it.cage.STATE == "RUNNING" and it.cage.live then
       local y2 = math.max(1, #panes) + 2
       if y2 <= body.height then put(body, 2, y2, { { "enter", S.key }, { #panes > 0 and " go to one of these, or open a new shell    " or " open a new shell    ", S.dim }, { "s", S.key }, { " new shell", S.dim } }) end
     end
@@ -1708,10 +1736,10 @@ local function show_keys(f, y, _, ...)
 end
 
 local HELP = {
-  "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" }, { "space", "fold or open the group you are on; Z all of them" },
+  "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" }, { "space", "or z: fold or open the group you are on, as a click on ▾ does" }, { "Z", "fold or open all groups" },
   { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "also cleared and hidden jobs, and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
-  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
+  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "start an ended corral session again, in its panes" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
   "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
@@ -1763,7 +1791,8 @@ local function draw(self, f)
   local enter = it and (it.held and "approve or deny" or ({ job = "open...", cage = "go into...", agent = "go to pane", pr = "open in..." })[it.kind]) or "open"
   if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
-  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  FOLD.hint(self, keys)
+  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
   if it and it.over then keys[#keys + 1] = { "C", self.state.hide_done and "show finished" or "hide finished" } end
@@ -1811,7 +1840,8 @@ local function draw_right(view, f)
   if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
-  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = { "s", "new shell" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  FOLD.hint(self, keys)
+  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
   if it and it.over then keys[#keys + 1] = { "C", self.state.hide_done and "show finished" or "hide finished" } end
@@ -1855,24 +1885,12 @@ function FOLD.set(self, key, to)
   rebuild(self)
   self:redraw()
 end
--- The family the cursor is in: its own when it has one, or else the one around it.
 function FOLD.here(self)
   if self.filter ~= "" then self.msg = "nothing is folded while you filter; esc clears the filter"; return end
-  local i = self.cur
-  local r = self.rows[i]
-  if not r or not r.it then return end
-  if r.key then return FOLD.set(self, r.key) end
-  if r.tree then
-    for j = i - 1, 1, -1 do
-      local q = self.rows[j]
-      if q.head then break end
-      if q.key and (q.sub or r.it.by and q.it and q.it.job == r.it.by) then
-        if q.it then self.sel = q.it.key end
-        return FOLD.set(self, q.key, true)
-      end
-    end
-  end
-  self.msg = "nothing to fold here: space folds a session with several agents, a project with several containers, or a job with jobs below it"
+  local key, open, it = FOLD.at(self)
+  if not key then self.msg = "nothing to fold here: space folds a session with several agents, a project with several containers, or a job with jobs below it"; return end
+  if it then self.sel = it.key end
+  FOLD.set(self, key, open)
 end
 function FOLD.all(self)
   if self.filter ~= "" then self.msg = "nothing is folded while you filter; esc clears the filter"; return end
@@ -2308,6 +2326,10 @@ local function open_item(self, it)
     m[1] = { "gh dash", "floating pane, on this pull request (d)", function(it) gh_dash(self, it) end }
     m[2] = { "tuicr", "review the diff in a floating pane (t)", function(it) tuicr(self, it) end }
     m[3] = { "browser", "on your own computer (o)", function(it) browser(self, it) end }
+  elseif it.cage and it.cage.lately then
+    m = RE.menu(self, it, PROJECTS, OUT.node)
+    if m then m[#m + 1] = { "log", "in a floating pane", function(it) open_log(self, it) end } end
+    return
   elseif it.cage and it.cage.live then
     m.title = "Go into " .. it.name
     for _, b in ipairs(self.panes and self.panes[it.job or ""] or {}) do
@@ -2384,6 +2406,12 @@ local function clear_job(self, it)
     self.msg = "no longer marked as stalled; u brings it back" .. (ok and "" or " (could not be saved: it lasts until Rex restarts)")
     return
   end
+  if it.cage and it.cage.lately then
+    local ok = set_cleared("cage " .. it.job, { it.cage.ended, os.time() })
+    rebuild(self)
+    self.msg = "cleared; u brings it back" .. (ok and "" or " (could not be saved: it lasts until Rex restarts)")
+    return
+  end
   if not it.over then self.msg = "c clears a finished job, the question of an agent, or the mark of a stalled job; this is none of them"; return end
   local ok = set_cleared(it.clear, not it.cleared and { it.group["end"], os.time() } or nil)
   rebuild(self)
@@ -2402,6 +2430,10 @@ local function unclear(self)                         -- the one cleared last, of
   for _, a in ipairs(self.agents or {}) do
     local c = clear_list()["ask " .. a.id]
     if c and (not at or c[2] >= at) and not asks(self, a) and asks(self, a, true) then key, at, back = "ask " .. a.id, c[2], a end
+  end
+  for id in pairs(self.recs or {}) do
+    local c = clear_list()["cage " .. id]
+    if c and (not at or c[2] >= at) then key, at, back = "cage " .. id, c[2], nil end
   end
   local job
   for _, it in ipairs(self.items) do
@@ -2494,6 +2526,8 @@ local function create(self)
     self:redraw()
   end)
   self:every(5, function() load_agents(self) end)
+  self:every(3, function() RE.tick(self) end)
+  self:every(30, function() RE.load(self, start, CORRAL) end)
   self:every(10, function() load_jobs(self); load_held(self); load_know(self) end)
   self:every(15, function() load_cages(self); load_panes(self); self.host_mem = host_mem() end)
   self:every(30, function() load_mem(self); load_scan(self, "jobs") end)
@@ -2576,9 +2610,10 @@ local function key(self, ev)
     if self.state.hide_done then self.old = false end
     rebuild(self)
     self.msg = self.state.hide_done and "finished jobs are hidden, also new ones; failed ones stay. C shows them again" or "finished jobs are shown"
-  elseif k == " " or k == "space" then FOLD.here(self)
+  elseif k == " " or k == "space" or k == "z" then FOLD.here(self)
   elseif k == "Z" then FOLD.all(self)
   elseif k == "L" then OUT.ask_login(self)
+  elseif k == "R" and it then RE.menu(self, it, PROJECTS, OUT.node)
   elseif k == "u" then unclear(self)
   elseif k == "a" then self.old = not self.old; rebuild(self)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = self.out and "asking Slurm again..." or "refreshing..."
