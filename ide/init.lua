@@ -181,13 +181,32 @@ local function project_session(label) for _, p in ipairs(PROJECTS) do if p.sessi
 
 -- Slurm can stop answering for hours. Then only the short squeue below is tried, less and less often, and all else that
 -- needs Slurm waits for it: a crowd of commands that hang helps nobody. self.slurm: true, false, or nil before the first answer.
-local SILENT = "Slurm is not answering"
-local function slurm_said(self, err)
+local OUT = {}                                         -- for the time that Slurm is silent
+OUT.node = (C.slurp("/proc/sys/kernel/hostname") or "this node"):match("^[^%s.]+") or "this node"
+OUT.silent = "Slurm is not responding on node " .. OUT.node
+function OUT.next_try(self)
+  if (self.jobs_running or {}).jobs then return "trying again now" end
+  local left = math.max(self.out.next - os.time(), 1)
+  return "next try in " .. (left >= 60 and math.ceil(left / 60) .. "m" or left .. "s") .. "; r tries now"
+end
+-- The lines under Slurm jobs while it is silent: what is wrong, why, and what helps.
+function OUT.lines(self)
+  local o, d = self.out, self.out.why
+  return { { "not responding on node " .. OUT.node .. " since " .. os.date("%H:%M", o.since), S.warn }, { d and d.what or "looking for the cause..." },
+    d and d.todo and { d.todo } or nil, { OUT.next_try(self), S.dim } }
+end
+function OUT.said(self, err)
   if err then
     local o = self.out or { since = os.time(), wait = 15 }
     if not o.asked then o.wait = math.min(o.wait * 2, 300) end      -- a try you asked for does not make the wait longer
     o.next, o.asked = os.time() + o.wait, nil
     self.slurm, self.out = false, o
+    if not err:find("did not answer within", 1, true) then o.why = { what = clean(err) }; return end      -- it says so itself
+    start(self, "slurm check", { "/usr/bin/python3", "-I", C.HOME .. "/.config/rex/ide/slurm-check.py" }, function(text, e)
+      local ok, d = pcall(rex.json.decode, text or "")
+      o.why = ok and type(d) == "table" and type(d.what) == "string" and { what = clean(d.what), todo = type(d.todo) == "string" and clean(d.todo) or nil }
+        or o.why or { what = "the cause could not be found" .. (e and ": " .. clean(e) or "") }
+    end)
   elseif not self.slurm then
     local back = self.out ~= nil
     self.slurm, self.out = true, nil
@@ -201,7 +220,7 @@ local function load_jobs(self, force)
   end
   start(self, "jobs", { "squeue", "--me", "--all", "-h", "-o", "%i\t%A\t%T\t%M\t%L\t%C\t%m\t%r\t%N\t%P\t%k\t%Z\t%j" }, function(out, err)
     self.errs.jobs = err
-    if not out then return slurm_said(self, err) end
+    if not out then return OUT.said(self, err) end
     local jobs = {}
     for line in out:gmatch("[^\n]+") do
       local f = {}
@@ -212,7 +231,7 @@ local function load_jobs(self, force)
       end
     end
     self.jobs, self.jobs_at = jobs, os.time()
-    slurm_said(self)
+    OUT.said(self)
   end)
 end
 
@@ -462,8 +481,9 @@ local KINDS = { { "job", "Slurm jobs" }, { "cage", "Corral" }, { "agent", "Agent
 local WORD = { job = "job", cage = "corral", agent = "agent", pr = "PR" }
 
 -- The items of a section as rows, with the jobs that a corral session sent below the job that runs it. A family stands where the
--- first of its members would, so one that needs you brings the others along.
-local function as_tree(items)
+-- first of its members would, so one that needs you brings the others along. folded: the keys of those shown without the jobs
+-- below them; inside: gets the key of the fold for every job left out.
+local function as_tree(items, folded, inside)
   local by_id, up, kids, rows, done = {}, {}, {}, {}, {}
   for _, it in ipairs(items) do if it.kind == "job" and it.job then by_id[it.job] = it end end
   for _, it in ipairs(items) do
@@ -474,8 +494,20 @@ local function as_tree(items)
   end
   local function put_in(it, lead, branch)
     done[it] = true
-    rows[#rows + 1] = { it = it, tree = branch and lead .. branch or nil }
-    local below = kids[it] or {}
+    local r, below = { it = it, tree = branch and lead .. branch or nil }, kids[it] or {}
+    rows[#rows + 1] = r
+    if #below > 0 then r.key = it.key end
+    if r.key and folded[it.key] then
+      r.n, r.wants = 0, 0
+      local function leave_out(p)
+        for _, k in ipairs(kids[p] or {}) do
+          done[k], inside[k.key] = true, it.key
+          r.n, r.wants = r.n + 1, r.wants + ((k.need or k.failed or k.stalled) and 1 or 0)
+          leave_out(k)
+        end
+      end
+      return leave_out(it)
+    end
     for i, k in ipairs(below) do put_in(k, branch and lead .. (branch == "└─ " and "   " or "│  ") or "", i == #below and "└─ " or "├─ ") end
   end
   for _, it in ipairs(items) do
@@ -553,6 +585,41 @@ local function asks(self, a, cleared_too)
   return clean(k.question)
 end
 
+-- Agents hang below their Rex session and corral sessions below their project, as jobs do below the one that sent them. One
+-- alone takes a single line. A folded family is one line too: it looks like its most urgent member, and that is the one the
+-- keys and the details are about, unless you were on another of them.
+local FOLD = {}                                        -- lists that fold: see FOLD.set
+function FOLD.families(self, rows, folded)
+  local function name_of(it) return it.agent and it.session or it.cage and it.cage.PROJECT end
+  local fams, order, out = {}, {}, {}
+  for _, r in ipairs(rows) do
+    local name = not self.by_project and name_of(r.it)
+    local f = name and fams[name]
+    if not f then f = { name = name, rows = {} }; order[#order + 1] = f; if name then fams[name] = f end end
+    table.insert(f.rows, r)
+  end
+  for _, f in ipairs(order) do
+    local first = f.rows[1].it
+    local key = f.name and first.kind .. "s of " .. f.name
+    if #f.rows < 2 then out[#out + 1] = f.rows[1]
+    elseif folded[key] then
+      local top, on_it, waits, busy = first, nil, 0, 0
+      for _, r in ipairs(f.rows) do
+        if (r.it.need and 0 or 1) * 10 + r.it.rank < (top.need and 0 or 1) * 10 + top.rank then top = r.it end
+        if r.it.key == self.sel then on_it = r.it end
+        waits, busy = waits + (r.it.need and 1 or 0), busy + (r.it.what == "working" and 1 or 0)
+      end
+      for _, r in ipairs(f.rows) do if r.it ~= (on_it or top) then self.inside[r.it.key] = key end end
+      out[#out + 1] = { it = on_it or top, like = top, key = key, n = #f.rows, name = f.name,
+        says = first.agent and (waits > 0 and waits .. " waiting" or busy > 0 and busy .. " working" or "") or "" }
+    else
+      out[#out + 1] = { sub = f.name, key = key }
+      for i, r in ipairs(f.rows) do r.short, r.tree = true, i < #f.rows and "├─ " or "└─ "; out[#out + 1] = r end
+    end
+  end
+  return out
+end
+
 local function rebuild(self)
   local items, by_job, cage_of = {}, {}, {}         -- by_job: Slurm jobs; cage_of: the corral session a job runs
   local function add(it) items[#items + 1] = it; return it end
@@ -563,7 +630,7 @@ local function rebuild(self)
     if r.live or self.old then
       local run = r.STATE == "RUNNING"
       local it = add{ kind = "cage", key = "cage " .. (r.job or r.PROJECT .. r.SESSION), icon = r.live and U.job_icon(r.STATE) or I.idle, st = run and S.busy or S.dim,
-        name = (r.SESSION ~= "-" and r.PROJECT .. " · " .. r.SESSION or r.PROJECT), right = r.live and hm(seconds(r.LEFT)) .. " left" or "ended", project = project_named(r.PROJECT),
+        name = (r.SESSION ~= "-" and r.PROJECT .. " · " .. r.SESSION or r.PROJECT), short = r.SESSION ~= "-" and r.SESSION or "main", right = r.live and hm(seconds(r.LEFT)) .. " left" or "ended", project = project_named(r.PROJECT),
         rank = r.live and 2 or 5, cage = r, job = r.job }
       if r.job then cage_of[r.job] = it end
     end
@@ -675,28 +742,27 @@ local function rebuild(self)
       if it.hide then g.hidden = (g.hidden or 0) + 1 else g.items[#g.items + 1] = it end
     end
   end
-  local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority, cage = self.errs.cages or self.out and SILENT, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
+  local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority, cage = self.errs.cages or self.out and OUT.silent, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
   local OLD = { job = self.errs.jobs, cage = ERR.cage, agent = self.errs.agents, pr = self.errs.prs }      -- so an empty list says nothing
   local LOADED = { job = self.jobs, cage = self.cages, agent = self.agents, pr = self.prs }
-  self.rows = {}
+  local folded = want == "" and self.state.folded or {}      -- a filter finds everything
+  self.rows, self.inside, self.folds = {}, {}, {}
   for id, g in pairs(seen) do g.id = id end
   for _, g in ipairs(groups) do
     if not self.by_project or #g.items > 0 then
       if #self.rows > 0 then self.rows[#self.rows + 1] = {} end
       self.rows[#self.rows + 1] = { head = g.title, n = count_text(g), err = not self.by_project and ERR[g.id] or nil }
-      local session
-      local rows, n = as_tree(g.items), {}
-      for _, r in ipairs(rows) do if r.it.agent then n[r.it.session] = (n[r.it.session] or 0) + 1 end end
-      for i, r in ipairs(rows) do
-        -- agents hang below their session, as jobs do below the one that sent them; one alone takes a single line
-        if r.it.agent and not self.by_project and n[r.it.session] > 1 then
-          if r.it.session ~= session then session = r.it.session; self.rows[#self.rows + 1] = { sub = session } end
-          local below = rows[i + 1]
-          r.short, r.tree = true, below and below.it.session == session and "├─ " or "└─ "
+      local out = self.out and not self.by_project
+      if out and g.id == "job" then
+        for _, l in pairs(OUT.lines(self)) do
+          for _, t in ipairs(U.wrap(l[1], math.max(20, (self.list_w or 50) - 5))) do self.rows[#self.rows + 1] = { note = t, style = l[2] or S.plain } end
         end
+      end
+      for _, r in ipairs(FOLD.families(self, as_tree(g.items, folded, self.inside), folded)) do
+        if r.key then self.folds[#self.folds + 1] = r.key end
         self.rows[#self.rows + 1] = r
       end
-      if #g.items == 0 then self.rows[#self.rows + 1] = { note = OLD[g.id] and "not known" .. (self.out and (g.id == "job" or g.id == "cage") and ", Slurm is silent" or "") or LOADED[g.id] and "none" or "loading..." } end
+      if #g.items == 0 and not (out and g.id == "job") then self.rows[#self.rows + 1] = { note = OLD[g.id] and (out and g.id == "cage" and "not known, corral needs Slurm" or "not known") or LOADED[g.id] and "none" or "loading..." } end
     end
   end
   -- stay on the same item; if it is gone, on the one now in its place
@@ -826,7 +892,7 @@ local function with_log(self, it, done)
   if path then self.logs[it.job] = path; return done(path) end
   if self.log_wait[it.job] then table.insert(self.log_wait[it.job], done); return end
   local ended = it.cage and not it.cage.live          -- Slurm has forgotten it; corral keeps the log next to its job id
-  if not ended and not self.slurm then return done(nil, SILENT) end
+  if not ended and not self.slurm then return done(nil, OUT.silent) end
   self.log_wait[it.job] = { done }
   local function found(p, why)
     if p then self.logs[it.job] = p end
@@ -880,7 +946,7 @@ local function load_view(self, it, force)
     self:redraw()
   end
   local function run(argv, use, limit)
-    if not it.pr and not self.slurm then return done(nil, SILENT) end      -- all others here ask Slurm
+    if not it.pr and not self.slurm then return done(nil, OUT.silent) end      -- all others here ask Slurm
     s.busy = true
     if not start(self, "view " .. k, argv, function(out, err) if out then use(out) else done(nil, err) end end, limit) then s.busy = nil end
   end
@@ -1200,8 +1266,7 @@ local function draw_bar(self, f, at)
       for k, e in pairs(self.errs) do if not (o and by_slurm[k]) then bad[#bad + 1] = k .. ": " .. e end end
       table.sort(bad)
       if o then
-        local left = o.next - os.time()
-        table.insert(bad, 1, SILENT .. (" since %s; "):format(os.date("%H:%M", o.since)) .. ((self.jobs_running or {}).jobs and "trying now" or "next try in " .. (left >= 60 and math.ceil(left / 60) .. "m" or math.max(left, 1) .. "s") .. ", r tries now"))
+        table.insert(bad, 1, OUT.silent .. " since " .. os.date("%H:%M", o.since) .. (o.why and ": " .. o.why.what or "") .. "; " .. OUT.next_try(self))
       end
       f:print(3, y, on(BAR, HEX.warn)(fit("⚠ " .. table.concat(bad, " · "), f.width - 4)))
     end
@@ -1226,11 +1291,15 @@ local function draw_list(self, f, at)
     if r.head then
       local x = f:print(2, y, S.label(fit(r.head, f.width - 6)))
       f:print(x + 2, y, r.err and S.warn("⚠") or S.dim(tostring(r.n)))
-    elseif r.sub then f:print(3, y, S.dim(fit(r.sub, f.width - 4)))
-    elseif r.note then f:print(4, y, S.dim(r.note))
+    elseif r.sub then
+      local x = f:print(3, y, S.dim(fit(r.sub, f.width - 6)))
+      f:print(x + 1, y, S.faint("▾"))
+      spot(at, 1, y, f.width, y, function() FOLD.set(self, r.key) end)
+    elseif r.note then f:print(4, y, (r.style or S.dim)(fit(r.note, f.width - 4)))
     elseif r.it then
-      local it, sel = r.it, self.top + y == self.cur
-      spot(at, 1, y, f.width, y, function() select_item(self, it.key) end)
+      local it, sel = r.like or r.it, self.top + y == self.cur
+      local key = r.it.key
+      spot(at, 1, y, f.width, y, function() select_item(self, key) end)
       local bg = sel and SEL or nil
       if sel then f:print(1, y, on(SEL)((" "):rep(f.width))); f:print(1, y, on(SEL, HEX.key, true)("▌")) end
       local x = 3
@@ -1238,13 +1307,21 @@ local function draw_list(self, f, at)
       if it.emoji or it.icon ~= " " then draw_icon(f, it.emoji and self.state.emojis and not r.tree and 2 or x, y, it, bg) end
       x = x + (r.tree and it.emoji and self.state.emojis and 3 or 2)
       if self.by_project then x = f:print(x, y, (bg and on(bg, HEX.dim) or S.dim)(("%-6s "):format(WORD[it.kind]))) end
-      local right = fit(it.right or "", math.floor(f.width * 0.4))
-      local state = it.state and f.width >= 50 and it.state
-      local note = it.note and f.width >= 44 and it.note      -- beside the time left, not in its place
+      local right = fit(r.name and "" or it.right or "", math.floor(f.width * 0.4))
+      local state = f.width >= 50 and (r.says or it.state)
+      if r.says and not state then right = r.says end
+      local note = not r.name and it.note and f.width >= 44 and it.note      -- beside the time left, not in its place
       local room = f.width - x - (state and 18 or width(right) + 1) - (note and width(note) + 2 or 0)
-      local name = fit(r.short and it.short or it.name, room)
+      local mark = r.key and (r.n and "▸ " .. r.n .. ((r.wants or 0) > 0 and " · " .. r.wants .. " for you" or "") or "▾")
+      if mark then room = room - width(mark) - 1 end
+      local name = fit(r.name or r.short and it.short or it.name, room)
       f:print(x, y, sel and on(SEL, it.need and HEX_OF[need_style(it)] or "#ffffff", true)(name) or it.need and need_style(it)(name) or it.rank >= 4 and not it.failed and S.dim(name) or S.plain(name))
-      if it.hint and room - width(name) > 6 then f:print(x + width(name) + 2, y, (bg and on(bg, HEX.dim) or S.dim)(fit(it.hint, room - width(name) - 2))) end
+      if mark then
+        local mx = x + width(name) + 1
+        f:print(mx, y, on(bg or "", (r.wants or 0) > 0 and HEX.warn or r.n and HEX.dim or HEX.faint)(mark))
+        if at then table.insert(at[3], #at[3], { at[1] + mx - 1, at[2] + y, at[1] + mx + 1, at[2] + y, function() FOLD.set(self, r.key) end }) end      -- before the spot of the row
+      end
+      if it.hint and not mark and room - width(name) > 6 then f:print(x + width(name) + 2, y, (bg and on(bg, HEX.dim) or S.dim)(fit(it.hint, room - width(name) - 2))) end
       if state then f:print(f.width - 17, y, on(bg or "", it.need and HEX_OF[need_style(it)] or not sel and HEX.dim or nil)(fit(state, 10))) end
       if note then f:print(f.width - width(right) - width(note) - 2, y, on(bg or "", HEX.warn, true)(note)) end
       f:print(f.width - width(right), y, (it.soon and on(bg or "", HEX.warn, true) or bg and on(bg) or S.dim)(right))
@@ -1598,7 +1675,7 @@ local function show_keys(f, y, _, ...)
 end
 
 local HELP = {
-  "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" },
+  "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" }, { "space", "fold or open the group you are on; Z all of them" },
   { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "also cleared and hidden jobs, and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
@@ -1732,6 +1809,46 @@ select_item = function(self, key)
       return true
     end
   end
+  local shut = self.inside and self.inside[key]
+  if shut then FOLD.set(self, shut, false); return select_item(self, key) end      -- open the fold it is in
+end
+-- Fold or open one family; to: true, false, or nil for the other way round.
+function FOLD.set(self, key, to)
+  local all = self.state.folded or {}
+  for k in pairs(all) do if k:match("^job ") and not self.by_key[k] then all[k] = nil end end      -- jobs that are gone
+  if to == nil then to = not all[key] end
+  all[key] = to or nil
+  self.state.folded = all
+  rebuild(self)
+  self:redraw()
+end
+-- The family the cursor is in: its own when it has one, or else the one around it.
+function FOLD.here(self)
+  if self.filter ~= "" then self.msg = "nothing is folded while you filter; esc clears the filter"; return end
+  local i = self.cur
+  local r = self.rows[i]
+  if not r or not r.it then return end
+  if r.key then return FOLD.set(self, r.key) end
+  if r.tree then
+    for j = i - 1, 1, -1 do
+      local q = self.rows[j]
+      if q.head then break end
+      if q.key and (q.sub or r.it.by and q.it and q.it.job == r.it.by) then
+        if q.it then self.sel = q.it.key end
+        return FOLD.set(self, q.key, true)
+      end
+    end
+  end
+  self.msg = "nothing to fold here: space folds a session with several agents, a project with several containers, or a job with jobs below it"
+end
+function FOLD.all(self)
+  if self.filter ~= "" then self.msg = "nothing is folded while you filter; esc clears the filter"; return end
+  local all, open = self.state.folded or {}, false
+  for _, k in ipairs(self.folds) do if not all[k] then open = true end end
+  if #self.folds == 0 then self.msg = "nothing to fold"; return end
+  if open then for _, k in ipairs(self.folds) do all[k] = true end else all = {} end
+  self.state.folded = all
+  rebuild(self)
 end
 
 local function open_log(self, it)
@@ -2193,7 +2310,9 @@ local function move(self, d)
     i, left = j, left - 1
   end
   local r = self.rows[i]
+  local was = self.rows[self.cur]
   if r and r.it then self.cur, self.sel, self.scroll, self.touched = i, r.it.key, 0, true end
+  if was and was.like and was ~= r then rebuild(self) end      -- a folded line you leave shows its most urgent member again
   if step < 0 and i <= 3 then self.top = 0 end
 end
 
@@ -2211,6 +2330,7 @@ end
 next_need = function(self)
   local all, at = {}, 0
   for _, r in ipairs(self.rows) do if r.it and r.it.need then all[#all + 1] = r.it end end
+  for key in pairs(self.inside) do local it = self.by_key[key]; if it and it.need then all[#all + 1] = it end end
   table.sort(all, sooner)
   for i, it in ipairs(all) do if it.key == self.sel then at = i end end
   if #all == 0 then self.msg = "nothing is waiting for you" .. ((self.only or self.filter ~= "") and " in this part of the list" or "") else select_item(self, all[at % #all + 1].key) end
@@ -2423,6 +2543,8 @@ local function key(self, ev)
     if self.state.hide_done then self.old = false end
     rebuild(self)
     self.msg = self.state.hide_done and "finished jobs are hidden, also new ones; failed ones stay. C shows them again" or "finished jobs are shown"
+  elseif k == " " or k == "space" then FOLD.here(self)
+  elseif k == "Z" then FOLD.all(self)
   elseif k == "u" then unclear(self)
   elseif k == "a" then self.old = not self.old; rebuild(self)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = self.out and "asking Slurm again..." or "refreshing..."
