@@ -35,10 +35,10 @@ def why(node, conf, sockets, calls=takes_calls):
     if re.search(r"(?mi)^\s*AuthType\s*=\s*auth/slurm\b", conf) and sockets is not None:
         q = token_queue(sockets)
         if q is None:
-            return {"what": "no Slurm service (slurmd) runs on this node", "todo": "ask MSI to start slurmd on %s; other nodes may work" % node}
+            return {"what": "no Slurm service (slurmd) runs on this node", "todo": "MSI can start slurmd on %s, but save your work first: that may end what still runs on this node" % node}
         if q[0] >= q[1]:
             return {"what": "the node's own Slurm service (slurmd) is stuck: %d requests wait, room for %d" % q,
-                    "todo": "ask MSI to restart slurmd on %s; other nodes may work" % node}
+                    "todo": "MSI can fix slurmd on %s, but save your work first: that may end what still runs on this node" % node}
     hosts = re.findall(r"(?mi)^\s*SlurmctldHost\s*=\s*([^\s(#]+)", conf)
     port = re.search(r"(?mi)^\s*SlurmctldPort\s*=\s*(\d+)", conf)
     if not hosts:

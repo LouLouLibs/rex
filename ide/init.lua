@@ -183,6 +183,8 @@ local function project_session(label) for _, p in ipairs(PROJECTS) do if p.sessi
 -- needs Slurm waits for it: a crowd of commands that hang helps nobody. self.slurm: true, false, or nil before the first answer.
 local OUT = {}                                         -- for the time that Slurm is silent
 OUT.node = (C.slurp("/proc/sys/kernel/hostname") or "this node"):match("^[^%s.]+") or "this node"
+OUT.logins = { "ahl01", "ahl02", "ahl03", "ahl04" }      -- L asks the first of these that answers
+OUT.format = "%i\t%A\t%T\t%M\t%L\t%C\t%m\t%r\t%N\t%P\t%k\t%Z\t%j"
 OUT.silent = "Slurm is not responding on node " .. OUT.node
 function OUT.next_try(self)
   if (self.jobs_running or {}).jobs then return "trying again now" end
@@ -193,7 +195,10 @@ end
 function OUT.lines(self)
   local o, d = self.out, self.out.why
   return { { "not responding on node " .. OUT.node .. " since " .. os.date("%H:%M", o.since), S.warn }, { d and d.what or "looking for the cause..." },
-    d and d.todo and { d.todo } or nil, { OUT.next_try(self), S.dim } }
+    d and d.todo and { d.todo } or nil, { OUT.next_try(self), S.dim },
+    (self.jobs_running or {}).login and { "asking a login node...", S.key }
+      or o.login and { ("below: from login node %s at %s; L asks again"):format(o.login, os.date("%H:%M", o.login_at)), S.key }
+      or { "L asks a login node, once", S.key } }
 end
 function OUT.said(self, err)
   if err then
@@ -213,24 +218,27 @@ function OUT.said(self, err)
     self.load_slurm(self, back)
   end
 end
+function OUT.jobs(out)
+  local jobs = {}
+  for line in out:gmatch("[^\n]+") do
+    local f = {}
+    for v in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
+    if #f >= 13 then
+      jobs[#jobs + 1] = { id = f[1], raw = f[2], state = f[3], used = f[4], left = f[5], cpus = tonumber(f[6]) or 0, mem = f[7], why = f[8],
+        node = f[9], part = f[10], comment = f[11], dir = f[12], name = table.concat(f, " ", 13) }
+    end
+  end
+  return jobs
+end
 local function load_jobs(self, force)
   if self.out and os.time() < self.out.next then
     if not force then return end
     self.out.asked = true
   end
-  start(self, "jobs", { "squeue", "--me", "--all", "-h", "-o", "%i\t%A\t%T\t%M\t%L\t%C\t%m\t%r\t%N\t%P\t%k\t%Z\t%j" }, function(out, err)
+  start(self, "jobs", { "squeue", "--me", "--all", "-h", "-o", OUT.format }, function(out, err)
     self.errs.jobs = err
     if not out then return OUT.said(self, err) end
-    local jobs = {}
-    for line in out:gmatch("[^\n]+") do
-      local f = {}
-      for v in (line .. "\t"):gmatch("([^\t]*)\t") do f[#f + 1] = v end
-      if #f >= 13 then
-        jobs[#jobs + 1] = { id = f[1], raw = f[2], state = f[3], used = f[4], left = f[5], cpus = tonumber(f[6]) or 0, mem = f[7], why = f[8],
-          node = f[9], part = f[10], comment = f[11], dir = f[12], name = table.concat(f, " ", 13) }
-      end
-    end
-    self.jobs, self.jobs_at = jobs, os.time()
+    self.jobs, self.jobs_at = OUT.jobs(out), os.time()
     OUT.said(self)
   end)
 end
@@ -249,27 +257,50 @@ local function load_mem(self)
 end
 
 local COLS = { "BACKEND", "PROJECT", "SESSION", "STATE", "JOB/WHERE", "LEFT", "ELAPSED", "CPUS", "MEM" }
+function OUT.cages(out)                                -- the table of corral ls, or nil when it looks different
+  local rows, at = {}, nil
+  for line in out:gmatch("[^\n]+") do
+    if not at then
+      at = {}
+      for i, c in ipairs(COLS) do at[i] = line:find(c, 1, true) end
+      if #at ~= #COLS then return nil end
+    elseif not line:match("^%.%.%.") then
+      local r = {}
+      for i, c in ipairs(COLS) do r[c] = line:sub(at[i], (at[i + 1] or #line + 2) - 1):gsub("^%s+", ""):gsub("%s+$", "") end
+      r.job = r["JOB/WHERE"]:match("^(%d+)@") or r["JOB/WHERE"]:match("^%d+$")
+      r.live = r.STATE ~= "ENDED" and r.STATE ~= "exited" and r.STATE ~= "stale"
+      rows[#rows + 1] = r
+    end
+  end
+  return rows
+end
 local function load_cages(self)                       -- corral asks Slurm as well
   if not self.slurm then return end
   start(self, "cages", { CORRAL, "ls", "--all", "--plain" }, function(out, err)
     self.errs.cages = err
     if not out then return end
-    local rows, at = {}, nil
-    for line in out:gmatch("[^\n]+") do
-      if not at then
-        at = {}
-        for i, c in ipairs(COLS) do at[i] = line:find(c, 1, true) end
-        if #at ~= #COLS then self.errs.cages = "corral ls: unknown table format"; return end
-      elseif not line:match("^%.%.%.") then
-        local r = {}
-        for i, c in ipairs(COLS) do r[c] = line:sub(at[i], (at[i + 1] or #line + 2) - 1):gsub("^%s+", ""):gsub("%s+$", "") end
-        r.job = r["JOB/WHERE"]:match("^(%d+)@") or r["JOB/WHERE"]:match("^%d+$")
-        r.live = r.STATE ~= "ENDED" and r.STATE ~= "exited" and r.STATE ~= "stale"
-        rows[#rows + 1] = r
-      end
-    end
-    self.cages = rows
+    local rows = OUT.cages(out)
+    if rows then self.cages = rows else self.errs.cages = "corral ls: unknown table format" end
   end)
+end
+-- Jobs and corral sessions once through a login node, for when Slurm is silent here. Only the L key does this.
+function OUT.ask_login(self)
+  if self.slurm then self.msg = "Slurm answers on this node; r refreshes"; return end
+  if (self.jobs_running or {}).login then self.msg = "a login node is being asked already"; return end
+  local argv = { "sh", C.HOME .. "/.config/rex/ide/login.sh", OUT.format, CORRAL }
+  for _, n in ipairs(OUT.logins) do argv[#argv + 1] = n end
+  self.msg = "asking a login node..."
+  start(self, "login", argv, function(out, err)
+    local o = self.out
+    if not o then return end                         -- Slurm answers here again, so that is newer
+    local node, jobs, cages, rc = (out or ""):match("^@([^\n]+)\n(.-)@corral\n(.*)@rc (%d+)")
+    if not node then self.msg = "no answer: " .. (err and clean(err):gsub("^sh: ", "") or "unreadable"); return end
+    self.jobs, self.jobs_at, o.login, o.login_at = OUT.jobs(jobs), os.time(), node, os.time()
+    cages = rc == "0" and OUT.cages(cages) or nil
+    o.cages = cages ~= nil
+    if cages then self.cages = cages end
+    self.msg = "from login node " .. node .. (cages and "" or "; it could not list the corral sessions")
+  end, 90)
 end
 
 -- What Claude Code itself wrote down about each agent: its last message, whether that ends on a question, your last prompt,
@@ -642,12 +673,14 @@ local function rebuild(self)
         cage.slurm, cage.project = j, cage.project or project_of(j.dir)
         if j.state == "RUNNING" then cage.right = hm(seconds(j.left)) .. " left" end
       end
+      local lost = j.id == HOST_JOB and (j.state == "PENDING" or j.node ~= "" and j.node ~= OUT.node and j.state == "RUNNING") or nil      -- we run, but not for Slurm
       local h, run = j.state == "PENDING" and (held[j.id] or held[j.raw]) or nil, j.state == "RUNNING"
       local by = (j.comment or ""):match("^corral:(%d+)") or h and h.by
       local q = j.state == "PENDING" and self.prio and self.prio.by_id[j.raw]
-      by_job[j.id] = add{ kind = "job", key = "job " .. j.id, icon = h and I.hold or U.job_icon(j.state, j.why), st = h and S.danger or run and S.busy or S.dim, name = j.id == HOST_JOB and "Rex runs here" or j.name,
-        right = run and hm(seconds(j.left)) .. " left" or q and ("queued #%d/%d"):format(q.rank, q.n) or j.state:lower(), queue = q or nil, rank = h and 0 or run and 2 or 3, project = project_of(j.dir) or cage and cage.project, by = by, runs = cage, held = h, slurm = j, job = j.id, sid = j.raw,
-        stalled = run and not cage and stalled_since(self, j.raw) or nil, need = h and "job " .. j.name .. " waits for your approval" or nil, need_at = h and h.since }
+      by_job[j.id] = add{ kind = "job", key = "job " .. j.id, icon = h and I.hold or U.job_icon(j.state, j.why), st = (h or lost) and S.danger or run and S.busy or S.dim, name = lost and "Rex's job, given up by Slurm" or j.id == HOST_JOB and "Rex runs here" or j.name,
+        right = run and hm(seconds(j.left)) .. " left" or q and ("queued #%d/%d"):format(q.rank, q.n) or j.state:lower(), queue = q or nil, rank = (h or lost) and 0 or run and 2 or 3, project = project_of(j.dir) or cage and cage.project, by = by, runs = cage, held = h, slurm = j, job = j.id, sid = j.raw,
+        stalled = run and not cage and stalled_since(self, j.raw) or nil, need = h and "job " .. j.name .. " waits for your approval" or lost and "Slurm gave up the job Rex runs in (" .. j.state:lower() .. "): save your work, Rex and its agents can end at any time" or nil,
+        need_at = h and h.since or lost and 0 or nil, lost = lost }
     end
   end
   for _, it in ipairs(items) do
@@ -743,7 +776,7 @@ local function rebuild(self)
     end
   end
   local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority, cage = self.errs.cages or self.out and OUT.silent, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
-  local OLD = { job = self.errs.jobs, cage = ERR.cage, agent = self.errs.agents, pr = self.errs.prs }      -- so an empty list says nothing
+  local OLD = { job = self.errs.jobs, cage = not (self.out and self.out.cages) and ERR.cage, agent = self.errs.agents, pr = self.errs.prs }      -- so an empty list says nothing
   local LOADED = { job = self.jobs, cage = self.cages, agent = self.agents, pr = self.prs }
   local folded = want == "" and self.state.folded or {}      -- a filter finds everything
   self.rows, self.inside, self.folds = {}, {}, {}
@@ -1164,7 +1197,7 @@ local function need_style(it) return it.ask and S.warn or S.danger end
 -- What needs you, in order: first what cannot go on without you, then pull requests and questions of agents that are done;
 -- the oldest first in each.
 local function sooner(a, b)
-  local x, y = (a.held or a.agent and not a.ask) and 0 or 1, (b.held or b.agent and not b.ask) and 0 or 1
+  local x, y = (a.lost or a.held or a.agent and not a.ask) and 0 or 1, (b.lost or b.held or b.agent and not b.ask) and 0 or 1
   if x ~= y then return x < y end
   if (a.need_at or 0) ~= (b.need_at or 0) then return (a.need_at or 0) < (b.need_at or 0) end
   return a.key < b.key
@@ -1213,7 +1246,7 @@ local function draw_bar(self, f, at)
     { "🤖", "Agents", agents.working .. " working", agents.working > 0 and "busy" or "dim", idle .. " not working" },
     { "🔀", "Pull requests", fix > 0 and fix .. " to fix" or reviews .. " to review", fix > 0 and "danger" or reviews > 0 and "busy" or "dim", (fix > 0 and reviews .. " to review · " or "") .. prs .. " open" },
   }
-  if host then tiles[#tiles + 1] = { "💻", "Rex job", hm(left) .. " left", left < 3 * 86400 and "warn" or "good", m and ("memory %.0f%%"):format(m * 100) or "", m and m > 0.7 and "warn" } end
+  if host and host.state == "RUNNING" then tiles[#tiles + 1] = { "💻", "Rex job", hm(left) .. " left", left < 3 * 86400 and "warn" or "good", m and ("memory %.0f%%"):format(m * 100) or "", m and m > 0.7 and "warn" } end
 
   for i, known in pairs{ [2] = self.jobs or false, [3] = self.cages or false, [4] = self.agents or false, [5] = self.prs or #PROJECTS == 0 } do
     if not known then tiles[i][3], tiles[i][4], tiles[i][5], tiles[i][6] = "…", "dim", "", nil end      -- not 0: not known yet
@@ -1681,7 +1714,7 @@ local HELP = {
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "S", "a shell in the project folder" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
-  "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "q", "close the block" },
+  "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
 }
 for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question; amber: it is done, and its last message asks" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "💤  ⚠", "a running job that seems stalled: for half an hour a silent log and almost no CPU use" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
 U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "edit")
@@ -2545,6 +2578,7 @@ local function key(self, ev)
     self.msg = self.state.hide_done and "finished jobs are hidden, also new ones; failed ones stay. C shows them again" or "finished jobs are shown"
   elseif k == " " or k == "space" then FOLD.here(self)
   elseif k == "Z" then FOLD.all(self)
+  elseif k == "L" then OUT.ask_login(self)
   elseif k == "u" then unclear(self)
   elseif k == "a" then self.old = not self.old; rebuild(self)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = self.out and "asking Slurm again..." or "refreshing..."
