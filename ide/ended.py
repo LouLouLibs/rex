@@ -187,7 +187,7 @@ def main():
         if starts is None:
             starts = history()
         rec["cmd"], rec["cwd"], rec["from"] = start_of(rec, dir, starts)
-        rec["shell"] = shell_of(rec)
+        rec["shell"], rec["dir"] = shell_of(rec), dir
         home = re.findall(r"broker v\d+: job (\d+),.* home pane (block:[0-9a-f-]+), session (session:[0-9a-f-]+)", tail(dir + "/panes/broker.log"))
         rec["home"] = [home[-1][1], home[-1][2]] if home and home[-1][0] == job else None
         ask = dict(re.findall(r"(?m)^#SBATCH.*--(cpus-per-task|mem|time)=(\S+)", script))

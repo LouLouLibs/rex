@@ -72,7 +72,7 @@ end
 
 -- Help fills the block while self.help is set (its value is the scroll position).
 -- list holds { key, what it does } and plain strings as headings; it flows into as many columns as fit.
-function M.draw_help(self, f, title, list)
+function M.draw_help(self, f, title, list, hint)      -- hint: how to scroll and close it, where that is not j/k and any key
   f:print(2, 1, KEY("◆ " .. title .. " keys"))
   local _, rest = f:cut_top(2)
   local body, foot = rest:cut_bottom(1)
@@ -93,7 +93,7 @@ function M.draw_help(self, f, title, list)
       else body:print(x, y, KEY(e[1])); body:print(x + 10, y, e[2]) end
     end
   end
-  foot:print(2, 1, DIM(rows > body.height and "j/k for more, any other key closes this" or "any key closes this"))
+  foot:print(2, 1, DIM(hint or rows > body.height and "j/k for more, any other key closes this" or "any key closes this"))
 end
 
 -- True when the key was for the help screen.

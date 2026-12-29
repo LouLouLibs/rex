@@ -89,6 +89,13 @@ def slurm_job(pid, kids):
             m = re.search(r"--jobid[= ](\d+)", " ".join(args[:12]))
             if m:
                 return m.group(1)
+        elif os.path.basename(args[0]) == "ssh" if args else False:
+            m = re.search(r": corral-state=(/[\w./-]+) ;", " ".join(args))      # through a login node, by on-login.sh
+            try:
+                with open(m.group(1) + "/job.id") as h:
+                    return h.read(40).strip()
+            except (OSError, AttributeError):
+                pass
         todo += kids.get(p, [])
     return None
 

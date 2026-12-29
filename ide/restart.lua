@@ -107,6 +107,21 @@ local function with(self, sid, use)                    -- use the panes of a ses
   if mine and mine.session_id ~= sid and not self.jumping then rex.call("session.detach", { session_id = sid }) end
   return a, b
 end
+-- The job of the container that this command is a shell in: srun here, or ssh to a login node (on-login.sh). Second: corral's
+-- folder of the session, for the latter; its job may not have started yet.
+function M.job_of(args)
+  local dir = args:match("^%S*ssh .*: corral%-state=(/[%w_./-]+) ;")
+  if dir then return (C.slurp(dir .. "/job.id") or ""):match("^%s*(%d+)%s*$"), dir end
+  return (args:match("^%S*srun .*%-%-jobid[ =](%d+) .*apptainer exec"))
+end
+local ON_LOGIN = C.HOME .. "/.config/rex/ide/on-login.sh"
+function M.on_login(dir) return { "/bin/sh", ON_LOGIN, dir } end
+-- How many shells the job of a session has had: each notes its folder in a file when it is at its prompt.
+local SHELLS_IN = [[h=${1%/sessions/*}; s=${1#"$h"}; s=${s#/sessions/}; find "$h/home/.corral/shells${s:+-$s}" -type f -newer "$1/job.sh" | wc -l]]
+local function shells_in(dir)
+  local r = rex.exec({ "sh", "-c", SHELLS_IN, "sh", dir }, { timeout = 5 })
+  return r and tonumber((r.stdout or ""):match("%d+")) or 0
+end
 -- "prompt": a shell waits for a command; the job number: inside a container; "busy": anything else; nil: the pane is gone.
 local function state_of(sid, id)
   local p = rex.call(TERM .. "process", { session_id = sid, block_id = id })
@@ -115,7 +130,9 @@ local function state_of(sid, id)
   if not f or not p.child then return "busy" end
   if f.pid == p.child.pid and SHELLS[f.name or ""] then return "prompt", f.cwd end
   local args = (C.slurp(("/proc/%d/cmdline"):format(f.pid)) or ""):gsub("%z", " ")
-  return args:match("^%S*srun .*%-%-jobid[ =](%d+) .*apptainer exec") or "busy"
+  local job, dir = M.job_of(args)
+  if dir then return "busy", nil, { job = job, dir = dir } end
+  return job or "busy"
 end
 local function type_in(sid, id, text)
   return rex.call(TERM .. "input", { session_id = sid, block_id = id, args = { parts = { { key = "ctrl+u" }, { paste = text }, { key = "enter" } } } })
@@ -164,11 +181,11 @@ local function targets(self, it, projects)
 end
 local function where(t) return (t.session or "this session") .. " › " .. (t.id and (t.tab ~= "" and t.tab or "its tab") or "new tab" .. ((t.tab or "") ~= "" and " " .. t.tab or "")) end
 
-local function begin(self, it, list, resume)
+local function begin(self, it, list, resume, login)
   local rec = it.cage.rec
   self.restarts = self.restarts or {}
   if self.restarts[it.job] then self.msg = "it is being started already"; return end
-  local job = { name = it.name, old = it.job, cmd = rec.cmd, shell = rec.shell, cwd = rec.cwd, at = os.time(), panes = {} }
+  local job = { name = it.name, old = it.job, cmd = (login or "") .. rec.cmd, shell = rec.shell and (login or "") .. rec.shell, login = login and true, came = 0, cwd = rec.cwd, at = os.time(), panes = {} }
   local mine = rex.block(self.id)
   for i, t in ipairs(list) do
     if i == 1 or resume then
@@ -176,7 +193,7 @@ local function begin(self, it, list, resume)
     end
   end
   self.restarts[it.job] = job
-  self.msg = "starting " .. it.name .. " in " .. where(list[1])
+  self.msg = "starting " .. it.name .. (login and " through a login node" or "") .. " in " .. where(list[1])
 end
 
 -- One step for every pane of every restart. Called every few seconds; does nothing when none is going on.
@@ -190,10 +207,15 @@ function M.tick(self)
       if stop then break end
       local first = i == 1
       if p.step ~= "done" then left = left + 1 end
-      if p.step ~= "done" and (first or job.inside) then
+      -- through a login node one after the other: a new shell in there is only known by their number
+      if p.step ~= "done" and (first or job.inside and (not job.login or job.panes[i - 1].step == "done")) then
         local _, err = with(self, p.session_id, function()
-          local state, cwd
-          if p.id then state, cwd = state_of(p.session_id, p.id) end
+          local state, cwd, far
+          if p.id then state, cwd, far = state_of(p.session_id, p.id) end
+          if far and far.job and far.job ~= job.old then
+            local n = p.step == "wait" and shells_in(far.dir)
+            if not n or n > job.came then state, job.came = far.job, n or job.came end
+          end
           if p.step == "open" then
             if state ~= "prompt" then                  -- gone, or you use it for something else: leave it alone
               local made, why = rex.call("session.new_window", { session_id = p.session_id, window_label = (p.tab or "") ~= "" and p.tab or nil, focus = false,
@@ -234,7 +256,11 @@ function M.tick(self)
       end
     end
     if stop then self.msg = stop; self.restarts[key] = nil
-    elseif left == 0 then self.msg = job.name .. " runs again as job " .. (job.inside or "?"); self.restarts[key] = nil end
+    elseif left == 0 then
+      self.restarts[key] = nil
+      if job.login and self.out and self.ask_login then self.ask_login(self) end      -- its line in the list; Slurm here cannot tell
+      self.msg = job.name .. " runs again as job " .. (job.inside or "?")
+    end
   end
   self.ticking = nil
 end
@@ -257,19 +283,22 @@ function M.menu(self, it, projects, node)
   local mem = tonumber((size[2] or ""):match("^(%d+)M$"))
   local m = { key = it.key, cur = 1 }
   m.title = "Start again: " .. table.concat({ (size[1] or "?") .. " CPU", mem and math.floor(mem / 1000 + 0.5) .. "G" or size[2] or "?", size[3] or "?" }, " · ") .. (rec.unfenced and " · no network fence" or "")
+  local login = self.out and rec.dir and quote(ON_LOGIN) .. " " .. quote(rec.dir) .. " " or nil      -- Slurm is silent here, not there
   local put = { "only write the command", "at the prompt in " .. where(list[1]) .. "; you press enter", function()
     local t = list[1]
     if not t.id then self.msg = "there is no pane for it; the command is in the details"; return end
     local ok, err = with(self, t.session_id, function()
-      if state_of(t.session_id, t.id) ~= "prompt" then return nil, "something runs in that pane" end
-      return rex.call(TERM .. "input", { session_id = t.session_id, block_id = t.id, args = { parts = { { key = "ctrl+u" }, { paste = rec.cmd } } } })
+      local state, cwd = state_of(t.session_id, t.id)
+      if state ~= "prompt" then return nil, "something runs in that pane" end
+      return rex.call(TERM .. "input", { session_id = t.session_id, block_id = t.id, args = { parts = { { key = "ctrl+u" }, { paste = (cwd ~= rec.cwd and "cd " .. quote(rec.cwd) .. " && " or "") .. (login or "") .. rec.cmd } } } })
     end)
     if ok then C.jump(self, { session_id = t.session_id, id = t.id }) else self.msg = "not written: " .. clean(tostring(err)) end
   end }
-  if self.out then m.title = "Slurm is silent on " .. node .. ", so nothing starts from here now"
+  if self.out and not login then m.title = "Slurm is silent on " .. node .. ", so nothing starts from here now"
   else
-    if n > 0 then m[1] = { "start, and resume " .. (n == 1 and "its agent" or n .. " agents"), "in " .. where(list[1]) .. (n > 1 and " and " .. n - 1 .. " more" or ""), function() begin(self, it, list, true) end } end
-    m[#m + 1] = { "start only", "in " .. where(list[1]), function() begin(self, it, list, false) end }
+    if login then m.title = m.title .. " · through a login node" end
+    if n > 0 then m[1] = { "start, and resume " .. (n == 1 and "its agent" or n .. " agents"), "in " .. where(list[1]) .. (n > 1 and " and " .. n - 1 .. " more" or ""), function() begin(self, it, list, true, login) end } end
+    m[#m + 1] = { "start only", "in " .. where(list[1]), function() begin(self, it, list, false, login) end }
   end
   m[#m + 1] = put
   self.menu, self.single = m, true

@@ -35,14 +35,14 @@ local TTL = { screen = 2, log = 3, details = 30, inside = 60, script = 3600, pr 
 -- ------------------------------------------------------------------ styles
 local style = rex.tui.style
 -- Red needs you, amber failed or runs low, blue runs, green went well; orange and light blue are titles and headings.
-local HEX = { text = "#e4e4e4", dim = "#767676", faint = "#5f5f5f", key = "#ffaf5f", busy = "#5fafff", warn = "#ffaf00", danger = "#ff5f5f", good = "#87d787" }
+local HEX = { text = "#e4e4e4", soft = "#9e9e9e", dim = "#767676", faint = "#5f5f5f", key = "#ffaf5f", busy = "#5fafff", warn = "#ffaf00", danger = "#ff5f5f", good = "#87d787" }
 local S = {
   dim = style{ fg = "#767676" }, faint = style{ fg = HEX.faint }, label = style{ bold = true, fg = "#87d7ff" }, title = style{ bold = true, fg = HEX.key },
   key = style{ bold = true, fg = HEX.key }, warn = style{ fg = HEX.warn }, danger = style{ bold = true, fg = HEX.danger }, good = style{ fg = HEX.good }, busy = style{ fg = HEX.busy },
-  plain = style{}, bold = style{ bold = true }, bad = style{ fg = HEX.warn },
+  line = style{ fg = "#4e4e4e" }, plain = style{}, bold = style{ bold = true }, bad = style{ fg = HEX.warn },
 }
 local HEX_OF = { [S.dim] = HEX.dim, [S.busy] = HEX.busy, [S.warn] = HEX.warn, [S.bad] = HEX.warn, [S.danger] = HEX.danger, [S.good] = HEX.good }
-local BAR, SEL, URGENT, MILD = "#262626", "#3a3a3a", "#3a1a1a", "#33270f"
+local BAR, SEL, URGENT, MILD, BAND = "#262626", "#3a3a3a", "#3a1a1a", "#33270f", "#303030"
 local cache_style = {}
 local function on(bg, fg, bold)                      -- a style with a background, made once
   local k = bg .. (fg or "") .. (bold and "b" or "")
@@ -285,24 +285,40 @@ local function load_cages(self)                       -- corral asks Slurm as we
   end)
 end
 -- Jobs and corral sessions once through a login node, for when Slurm is silent here. Only the L key does this.
-function OUT.ask_login(self)
+function OUT.ask_login(self, quiet)                    -- quiet: says nothing, so that it never covers another message
+  local say = function(m) if not quiet then self.msg = m end end
   if self.slurm then self.msg = "Slurm answers on this node; r refreshes"; return end
-  if (self.jobs_running or {}).login then self.msg = "a login node is being asked already"; return end
+  if (self.jobs_running or {}).login then say("a login node is being asked already"); return end
   local argv = { "sh", C.HOME .. "/.config/rex/ide/login.sh", OUT.format, CORRAL }
   for _, n in ipairs(OUT.logins) do argv[#argv + 1] = n end
-  self.msg = "asking a login node..."
+  say("asking a login node...")
   start(self, "login", argv, function(out, err)
     local o = self.out
     if not o then return end                         -- Slurm answers here again, so that is newer
     local node, jobs, cages, rc = (out or ""):match("^@([^\n]+)\n(.-)@corral\n(.*)@rc (%d+)")
-    if not node then self.msg = "no answer: " .. (err and clean(err):gsub("^sh: ", "") or "unreadable"); return end
+    if not node then say("no answer: " .. (err and clean(err):gsub("^sh: ", "") or "unreadable")); return end
     self.jobs, self.jobs_at, o.login, o.login_at = OUT.jobs(jobs), os.time(), node, os.time()
     cages = rc == "0" and OUT.cages(cages) or nil
     o.cages = cages ~= nil
     if cages then self.cages = cages end
-    self.msg = "from login node " .. node .. (cages and "" or "; it could not list the corral sessions")
+    say("from login node " .. node .. (cages and "" or "; it could not list the corral sessions"))
   end, 90)
 end
+
+function OUT.tools(self, keys)                         -- C and a, for the line with the keys; a click presses them as well
+  local done = false
+  for _, it in ipairs(self.items) do done = done or it.over ~= nil end
+  local function add(k, what) keys[#keys + 1] = { k, what, function() OUT.show(self, k) end } end
+  if done or self.state.hide_done then add("C", self.state.hide_done and not self.old and "show finished" or "hide finished") end
+  add("a", self.old and ((self.jobs_running or {})["scan week"] and not self.week and "looking..." or "hide older") or "show older")
+end
+OUT.CANCEL = require("ide.cancel")
+function OUT.fresh(self)                               -- after a job was ended
+  if self.out then return OUT.ask_login(self, true) end
+  load_jobs(self, true); load_cages(self)
+end
+-- Whether x can end what the cursor is on.
+function OUT.can_end(it) return it and it.job and it.job ~= HOST_JOB and (it.slurm or it.cage and it.cage.live) end
 
 -- What Claude Code itself wrote down about each agent: its last message, whether that ends on a question, your last prompt,
 -- and its recap. By pane; agents.py finds and reads the transcripts, from where it stopped the last time.
@@ -356,7 +372,8 @@ local function load_agents(self)
     if mark ~= self.agents_mark then self.agents_mark = mark; load_know(self) end      -- one started, stopped or went on
   end)
 end
--- Panes with a shell inside a corral session, by the session's job: each runs srun --jobid JOB on its own terminal.
+-- Panes with a shell inside a corral session, by the session's job: each runs srun --jobid JOB on its own terminal,
+-- or ssh to a login node.
 local PANES = [[env REX_AUTOSTART=0 rex do "$1" || exit; echo; ps -u "$(id -u)" -o pid=,tty=,args= ]]
 local function load_panes(self)
   start(self, "panes", { "sh", "-c", PANES, "sh", C.HOME .. "/.config/rex/ide/panes.lua" }, function(out, err)
@@ -367,7 +384,7 @@ local function load_panes(self)
       local pid, t, args = line:match("^%s*(%d+)%s+(%S+)%s+(.*)$")
       if pid then
         tty[pid] = t
-        local j = t ~= "?" and args:match("^srun .*%-%-jobid[ =](%d+) .*apptainer exec")
+        local j = t ~= "?" and RE.job_of(args) or nil
         if j then job[t] = j end
       end
     end
@@ -410,15 +427,16 @@ local function name_agents(self)
 end
 local function load_held(self) return self.slurm and approve.load(self, function() self.errs.held = self.held_err end) end
 local function load_scan(self, kind, force)
-  if kind == "jobs" and not self.slurm then return end
+  if kind ~= "prs" and not self.slurm then return end
   local list = {}
   for _, p in ipairs(PROJECTS) do list[#list + 1] = { name = p.name, paths = p.paths, skip = p.skip and #p.skip > 0 and p.skip or nil } end
   if #list == 0 then return end
   start(self, "scan " .. kind, { "nice", "/usr/bin/python3", "-I", SCAN, kind .. (force and "!" or ""), rex.json.encode(list) }, function(out, err)
     local ok, d = pcall(rex.json.decode, out or "")
     ok = ok and type(d) == "table" and d.projects
-    self.errs[kind == "prs" and "prs" or "ended"] = not ok and (err or "unreadable answer") or nil
-    if ok then self[kind == "prs" and "prs" or "ended"] = d.projects end
+    local into = kind == "jobs" and "ended" or kind      -- week: only while a shows older jobs
+    self.errs[into] = not ok and (err or "unreadable answer") or nil
+    if ok then self[into] = d.projects end
     if ok and kind == "prs" then self.load_alerts(self, force) end
   end, 60)
 end
@@ -487,7 +505,7 @@ local function load_slurm(self, back, force)          -- back: after a time with
   for _, s in pairs(self.cache) do if s.err then s.at = nil end end      -- the open details try again at once
 end
 local function load_all(self, force)
-  self.load_alerts, self.load_slurm = load_alerts, load_slurm
+  self.load_alerts, self.load_slurm, self.ask_login = load_alerts, load_slurm, OUT.ask_login
   load_jobs(self, true); load_slurm(self, false, force); load_agents(self); load_panes(self); load_scan(self, "prs", force)
 end
 
@@ -733,6 +751,19 @@ local function rebuild(self)
       end
     end
   end
+  -- with a: all others of the last week, dim, also those that failed: they are not news any more
+  for name, p in pairs(self.old and self.week or {}) do
+    local listed = {}
+    for _, g in ipairs(((self.ended or {})[name] or {}).ended or {}) do listed[g.name] = true end
+    for _, g in ipairs(p.ended or {}) do
+      local e, n = g.last, g.ok + g.cancelled
+      for _, k in pairs(g.bad) do n = n + k end
+      if not listed[g.name] and not by_job[e.id] and not live[g.name] then
+        by_job[e.id] = add{ kind = "job", key = "job " .. e.id, icon = U.job_icon(e.state), st = S.dim, name = g.name .. (n > 1 and " ×" .. n or ""), right = (BAD[e.state] and BAD[e.state] .. " " or "") .. C.ago(e["end"]),
+          rank = 5, at = e["end"], project = name ~= "" and name or nil, over = e, group = g, job = e.id, runs = cage_of[e.id], ran_cage = (e.log or ""):match("/apptainer/.*job%-%d+%.log$") and true, cleared = true, past = true }
+      end
+    end
+  end
   local called = name_agents(self)
   for _, a in ipairs(self.agents or {}) do
     local ask, by = asks(self, a), called[a.id]
@@ -794,7 +825,7 @@ local function rebuild(self)
       if it.hide then g.hidden = (g.hidden or 0) + 1 else g.items[#g.items + 1] = it end
     end
   end
-  local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority, cage = self.errs.cages or self.out and OUT.silent, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
+  local ERR = { job = self.errs.jobs or self.errs.ended or self.errs.held or self.errs.priority or self.old and self.errs.week, cage = self.errs.cages or self.out and OUT.silent, agent = self.errs.agents, pr = self.errs.prs or self.errs.alerts }
   local OLD = { job = self.errs.jobs, cage = not (self.out and self.out.cages) and ERR.cage, agent = self.errs.agents, pr = self.errs.prs }      -- so an empty list says nothing
   local LOADED = { job = self.jobs, cage = self.cages, agent = self.agents, pr = self.prs }
   local folded = want == "" and self.state.folded or {}      -- a filter finds everything
@@ -1278,9 +1309,9 @@ local function draw_bar(self, f, at)
   -- Each tile has a fixed place for this width of the pane: a number that gets longer moves nothing.
   local SLOT = { ["Needs you"] = 19, Slurm = 27, Priority = 18, Corral = 20, Agents = 17, ["Pull requests"] = 24, ["Rex job"] = 14 }
   local function color(c) return c and HEX[c] or HEX.text end
-  for y = 1, f.height do f:print(1, y, on(BAR)((" "):rep(f.width))) end
+  local tall = f.height >= 3
+  for y = 1, tall and 3 or 1 do f:print(1, y, on(BAR)((" "):rep(f.width))) end
   if not self.state.emojis then for _, t in ipairs(tiles) do t[1] = QUIET_BAR[t[2]] or "·" end end
-  local tall = f.height - (self.note_line and 1 or 0) >= 3
   local room = f.width - #clock - 5
   local function tile_width(t) return tall and SLOT[t[2]] or width(t[1]) + 1 + width(t[3]) end
   local function total() local n = 2 * (#tiles - 1); for _, t in ipairs(tiles) do n = n + tile_width(t) end return n end
@@ -1301,7 +1332,7 @@ local function draw_bar(self, f, at)
   end
   f:print(f.width - #clock, 1, on(BAR, late and HEX.warn or nil)(clock))
 
-  -- a last line only when there is something to say
+  -- the last line: what needs you, set apart from the bar where there is room
   if self.note_line then
     local y = f.height
     if first then
@@ -1309,9 +1340,14 @@ local function draw_bar(self, f, at)
       f:print(1, y, on(back)((" "):rep(f.width)))
       spot(at, 1, y, f.width, y, function() next_need(self) end)
       f:print(1, y, on(back, mark)("▌"))
-      local x2 = f:print(3, y, on(mark, "#101214", true)(" n ")) + 1
-      if first.emoji then x2 = draw_icon(f, x2, y, first, back) + 1 end
-      f:print(x2, y, on(back)(fit(first.need .. (need > 1 and ("   (+%d more)"):format(need - 1) or ""), f.width - x2 - 2)))
+      local x2 = first.emoji and draw_icon(f, 3, y, first, back) + 1 or 3
+      local words, more = f.width >= 60 and " go to it" or "", need > 1 and ("+%d more  "):format(need - 1) or ""
+      local x3 = f.width - width(more) - 3 - width(words)
+      f:print(x2, y, on(back)(fit(first.need, x3 - x2 - 2)))
+      x3 = f:print(x3, y, on(back, mark)(more))
+      x3 = f:print(x3, y, on(mark, "#101214", true)(" n "))
+      f:print(x3, y, on(back)(words))
+    elseif not next(self.errs) then f:print(3, y, S.faint("✔ nothing needs you"))
     else
       local bad = {}
       local o, by_slurm = self.out, { jobs = true, cages = true, priority = true, ended = true, held = true, ["stalled jobs"] = true }
@@ -1320,9 +1356,21 @@ local function draw_bar(self, f, at)
       if o then
         table.insert(bad, 1, OUT.silent .. " since " .. os.date("%H:%M", o.since) .. (o.why and ": " .. o.why.what or "") .. "; " .. OUT.next_try(self))
       end
-      f:print(3, y, on(BAR, HEX.warn)(fit("⚠ " .. table.concat(bad, " · "), f.width - 4)))
+      f:print(3, y, S.warn(fit("⚠ " .. table.concat(bad, " · "), f.width - 4)))
     end
   end
+end
+
+-- The rows on top, from f; returns the rest and how many rows it took. With room, the line for what needs you is always there,
+-- with an empty row above and below, so that nothing moves when it comes and goes.
+function OUT.top(self, f, spots)
+  local roomy = f.height >= 30
+  self.note_line = roomy or next(self.errs) ~= nil
+  for _, it in ipairs(self.items) do if it.need then self.note_line = true end end
+  local bar, rest = f:cut_top(roomy and 5 or (f.height >= 24 and 3 or 1) + (self.note_line and 1 or 0))
+  draw_bar(self, bar, { 0, 0, spots })
+  if f.height >= 24 then _, rest = rest:cut_top(1) end
+  return rest, f.height - rest.height
 end
 
 local select_item, go_to
@@ -1575,13 +1623,16 @@ local function queue_lines(self)
   return out
 end
 
+function OUT.rule(f, y) f:print(1, y, S.line(("─"):rep(f.width))) end
+function OUT.strip(f, y, bg) f:print(1, y, on(bg or BAND)((" "):rep(f.width))) end
+function OUT.say(self, foot, w) OUT.strip(foot, 1, BAR); foot:print(2, 1, on(BAR, HEX.warn)(fit(self.msg, w))) end
+
 local function draw_view(self, f, at)
   local it = current(self)
   if not it then f:print(2, 1, S.dim("Nothing selected.")); return end
   local what = { job = "job", cage = "corral session", agent = "agent", pr = "pull request" }
   local tail = what[it.kind] .. (it.project and it.project ~= it.session and "  ·  " .. it.project or "")
-  f:print(1, 1, S.key("▌"))
-  local x = it.emoji and draw_icon(f, 3, 1, it) + 1 or 2
+  local x = it.emoji and draw_icon(f, 2, 1, it) + 1 or 2
   x = f:print(x, 1, S.title(fit(it.name, f.width - width(tail) - x - 2)))
   f:print(x + 2, 1, S.dim(tail))
   local y = facts(self, it, f)
@@ -1589,25 +1640,26 @@ local function draw_view(self, f, at)
   local tab = tab_of(self, it)
   local s = slot(self, it, tab)
   x = 2
+  OUT.strip(f, y + 1)                                -- strips, not lines: what an agent's terminal shows has lines of its own
   for i, t in ipairs(tabs_of(it)) do
     local open = t[1] == tab
-    if open then f:print(x, y + 2, S.key(("━"):rep(width(t[2])))) end
-    spot(at, x - 1, y + 1, x + width(t[2]), y + 2, function() self.tabs[it.kind], self.scroll = i, 0 end)
-    x = f:print(x, y + 1, (open and S.title or S.dim)(t[2])) + 4
+    spot(at, x - 1, y + 1, x + width(t[2]), y + 1, function() self.tabs[it.kind], self.scroll = i, 0 end)
+    x = f:print(x - 1, y + 1, (open and on(HEX.key, "#101214", true) or on(BAND, HEX.soft))(" " .. t[2] .. " ")) + 3
   end
-  if s.path then f:print(x + 1, y + 1, S.faint(fit(s.path:match("[^/]*$"), f.width - x - 1))) end
+  if s.path then f:print(x + 1, y + 1, on(BAND, HEX.dim)(fit(s.path:match("[^/]*$"), f.width - x - 1))) end
 
   -- what belongs with it, at the bottom, each with a digit to go there
   local rel = related(self, it)
   self.links = {}
-  local above = y + (f.height >= 24 and 3 or 2)
+  local above = y + (f.height >= 24 and 2 or 1)
   local _, body = f:cut_top(above)
   local n = math.min(#rel, 9, math.max(0, math.floor(body.height / 3) - 1))
   if n > 0 then
     local foot
     body, foot = body:cut_bottom(n + 1)
-    foot:print(2, 1, S.label("Related"))
-    if #rel > n then foot:print(10, 1, S.dim("first " .. n .. " of " .. #rel)) end
+    OUT.strip(foot, 1)
+    foot:print(2, 1, on(BAND, "#87d7ff", true)("Related"))
+    if #rel > n then foot:print(11, 1, on(BAND, HEX.soft)("first " .. n .. " of " .. #rel)) end
     for i = 1, n do
       local r = rel[i]
       self.links[i] = r.it.key
@@ -1723,23 +1775,28 @@ local function draw_view(self, f, at)
 end
 
 -- U.keys, in the colors of this block.
-local function show_keys(f, y, _, ...)
+local function show_keys(f, y, at, ...)               -- at: as for spot, for the keys that a click presses
   local all, x, tail = { ... }, 2, 0
+  local bg = at and at.bg
+  if bg then OUT.strip(f, y, bg) end
   local function w(k) return width(k[1] .. " " .. k[2]) + 3 end
   for i = math.max(1, #all - 1), #all do tail = tail + w(all[i]) end
   for i, k in ipairs(all) do
     if i > #all - 2 or x + w(k) + tail <= f.width + 3 then
-      x = f:print(x, y, S.key(k[1]))
-      x = f:print(x, y, S.dim(" " .. k[2] .. "   "))
+      local from = x
+      x = f:print(x, y, (bg and on(bg, HEX.key, true) or S.key)(k[1]))
+      x = f:print(x, y, (bg and on(bg, HEX.soft) or S.dim)(" " .. k[2] .. "   "))
+      if k[3] and at then spot(at, from, y, x - 4, y, k[3]) end
     end
   end
 end
 
 local HELP = {
-  "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "next thing that needs you" }, { "/", "filter; Esc clears it" }, { "space", "or z: fold or open the group you are on, as a click on ▾ does" }, { "Z", "fold or open all groups" },
-  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "also cleared and hidden jobs, and ended corral sessions" },
+  "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "go to what needs you; again for the next one" }, { "/", "filter; Esc clears it" }, { "space", "or z: fold or open the group you are on, as a click on ▾ does" }, { "Z", "fold or open all groups" },
+  { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "all jobs of the last 7 days, also cleared ones, and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
-  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "start an ended corral session again, in its panes" }, { "S", "a shell in the project folder" },
+  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "start an ended corral session again, in its panes; through a login node while Slurm is silent here" }, { "S", "a shell in the project folder" },
+  { "x", "end a job, waiting or running, or a corral session; asks first" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
   "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
@@ -1764,13 +1821,8 @@ local function draw(self, f)
   local spots = {}
   self.spots = spots
   f = above_box(self, f)
-  if self.help then return U.draw_help(self, f, "Cluster", HELP) end
-  self.note_line = next(self.errs) ~= nil
-  for _, it in ipairs(self.items) do if it.need then self.note_line = true end end
-  local bar, rest = f:cut_top((f.height >= 24 and 3 or 1) + (self.note_line and 1 or 0))
-  draw_bar(self, bar, { 0, 0, spots })
-  if f.height >= 24 then _, rest = rest:cut_top(1) end
-  local top = f.height - rest.height
+  if self.help then return U.draw_help(self, f, "Cluster", HELP, "esc or ? closes this; j/k and a click go on in the list; J/K scroll") end
+  local rest, top = OUT.top(self, f, spots)
   local body, foot = rest:cut_bottom(1)
   local wide = f.width >= WIDE
   self.hidden = not wide and not self.single
@@ -1785,21 +1837,22 @@ local function draw(self, f)
     draw_view(self, right, { w + 1, top, spots })
   elseif self.single then draw_view(self, body, { 0, top, spots }) else draw_list(self, body, { 0, top, spots }) end
 
-  if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
-  if self.typing then return show_keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
+  if self.msg then OUT.say(self, foot, f.width - 2); return end
+  if self.typing then return show_keys(foot, 1, { bg = BAR }, { "enter", "keep the filter" }, { "Esc", "clear" }) end
   local it = current(self)
   local enter = it and (it.held and "approve or deny" or ({ job = "open...", cage = "go into...", agent = "go to pane", pr = "open in..." })[it.kind]) or "open"
-  if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
+  if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
   FOLD.hint(self, keys)
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
-  if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
-  if it and it.over then keys[#keys + 1] = { "C", self.state.hide_done and "show finished" or "hide finished" } end
+  if it and (it.over and not it.past or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
+  if wide or not self.single then OUT.tools(self, keys) end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
   if it and #tabs_of(it) > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
-  for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "next waiting" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
-  show_keys(foot, 1, "", unpack(keys))
+  for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "needs you" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
+  show_keys(foot, 1, { 0, f.height - 1, spots, bg = BAR }, unpack(keys))
 end
 
 -- Two blocks: the list keeps everything it knows and does all the work; the details pane draws from it and hands it its
@@ -1807,14 +1860,62 @@ end
 local LISTS = {}                                     -- list blocks by id
 local function has_view(self) return self.view ~= nil end
 
+function OUT.presses(self, k) return function() OUT.key(self, { key = k }) end end
+function OUT.item_keys(self)                           -- what works on the item the cursor is on
+  local it, keys = current(self), {}
+  local function add(k, what) keys[#keys + 1] = { k, what, OUT.presses(self, k) } end
+  if not it then return keys end
+  if it.agent then add("m", it.need and "answer" or "message") elseif it.failed or it.pr and it.way then add("m", "hand to an agent") end
+  if it.cage then if it.cage.live then add("s", "new shell") else add("R", "start again") end end
+  if it.pr then add("d", "gh dash"); add("t", "tuicr"); add("o", "browser") end
+  if OUT.can_end(it) then add("x", "end") end
+  if it.over and not it.past or it.stalled then add("c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear") end
+  local group, open = FOLD.at(self)
+  if group and self.filter == "" then add("space", open and "fold" or "unfold") end
+  if it.project then add("S", "project shell") end
+  return keys
+end
+function OUT.list_keys(self)
+  local keys = {}
+  local function add(k, what) keys[#keys + 1] = { k, what, OUT.presses(self, k) } end
+  if self.out then add("L", "ask login node") end
+  add("g", self.by_project and "by kind" or "by project"); add("tab", "next section"); add("Z", "fold all"); add("r", "refresh"); add("b", "back"); add("u", "undo clear"); add("v", "one block")
+  return keys
+end
+
+function OUT.lines_of(keys, w)                         -- the keys in lines of that width
+  local lines, x = {}, w
+  for _, k in ipairs(keys) do
+    local n = width(k[1] .. " " .. k[2])
+    if x + n > w then lines[#lines + 1] = {}; x = 1 end
+    table.insert(lines[#lines], k)
+    x = x + n + 3
+  end
+  return lines
+end
+
 local function draw_left(self, f)
   if not has_view(self) then return draw(self, f) end
   self.list_w, self.hidden, self.total = f.width, false, nil
-  local body, foot = f:cut_bottom(1)
   self.spots = {}
+  local body, foot = f:cut_bottom(1)
+  local item, list = OUT.lines_of(OUT.item_keys(self), f.width), OUT.lines_of(OUT.list_keys(self), f.width)
+  local free = f.height - #self.rows - 4             -- without a blank line, the line across, the keys of the item and the bottom line
+  if not self.typing and free >= 1 then              -- only in lines the list leaves empty; the bottom line stays as it is
+    local n, more = math.min(free, #list, 2), nil
+    body, more = body:cut_bottom(n + 2)
+    OUT.rule(more, 1)
+    local at = { 0, body.height, self.spots }
+    if item[1] then show_keys(more, 2, at, unpack(item[1])) end
+    for i = 1, n do show_keys(more, i + 2, at, unpack(list[i])) end
+  end
   draw_list(self, body, { 0, 0, self.spots })
-  if self.typing then return show_keys(foot, 1, "", { "enter", "keep the filter" }, { "Esc", "clear" }) end
-  show_keys(foot, 1, "", { "enter", "open" }, { "/", "filter" }, { "p", "project" }, { "n", "next" }, { "?", "keys" })
+  if self.typing then return show_keys(foot, 1, nil, { "enter", "keep the filter" }, { "Esc", "clear" }) end
+  local keys = { { "enter", "open", OUT.presses(self, "enter") } }
+  OUT.tools(self, keys)
+  if f.width >= 70 then for _, k in ipairs{ { "/", "filter" }, { "p", "project" }, { "n", "needs you" } } do keys[#keys + 1] = { k[1], k[2], OUT.presses(self, k[1]) } end end
+  keys[#keys + 1] = { "?", "keys", OUT.presses(self, "?") }
+  show_keys(foot, 1, { 0, f.height - 1, self.spots }, unpack(keys))
 end
 
 local function master(view)                          -- the list a details pane belongs to; also after a plugin restart
@@ -1828,25 +1929,21 @@ local function draw_right(view, f)
   if not self then f:print(2, 1, S.dim("The list this belongs to is not there. q closes this pane.")); return end
   view.w, view.h, view.spots = f.width, f.height, {}
   f = above_box(self, f)
-  if self.help then return U.draw_help(self, f, "Cluster", HELP) end
-  self.note_line = next(self.errs) ~= nil
-  for _, it in ipairs(self.items) do if it.need then self.note_line = true end end
-  local bar, rest = f:cut_top((f.height >= 24 and 3 or 1) + (self.note_line and 1 or 0))
-  draw_bar(self, bar, { 0, 0, view.spots })
-  if f.height >= 24 then _, rest = rest:cut_top(1) end
+  if self.help then return U.draw_help(self, f, "Cluster", HELP, "esc or ? closes this; j/k and a click go on in the list; J/K scroll") end
+  local rest, top = OUT.top(self, f, view.spots)
   local body, foot = rest:cut_bottom(1)
-  draw_view(self, body, { 0, f.height - rest.height, view.spots })
-  if self.msg then foot:print(2, 1, S.warn(fit(self.msg, f.width - 2))); return end
-  if self.menu then return show_keys(foot, 1, "", { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
+  draw_view(self, body, { 0, top, view.spots })
+  if self.msg then OUT.say(self, foot, f.width - 2); return end
+  if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   FOLD.hint(self, keys)
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
-  if it and (it.over or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
-  if it and it.over then keys[#keys + 1] = { "C", self.state.hide_done and "show finished" or "hide finished" } end
+  if it and (it.over and not it.past or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
   for _, k in ipairs{ { "< >", "divider" }, { "v", "one block" }, { "?", "all keys" }, { "q", "close both" } } do keys[#keys + 1] = k end
-  show_keys(foot, 1, "", unpack(keys))
+  show_keys(foot, 1, { bg = BAR }, unpack(keys))
 end
 
 -- ------------------------------------------------------------------ actions
@@ -1934,6 +2031,10 @@ local function new_shell(self, it)
       local cmd = { CORRAL, "apptainer", "--policy", policy, "--project", info.project }
       if name then cmd[#cmd + 1] = "--session"; cmd[#cmd + 1] = name end
       cmd[#cmd + 1] = "shell"
+      if self.out then                               -- through a login node: srun gets no answer here
+        local far = RE.on_login(dir)
+        table.move(cmd, 1, #cmd, #far + 1, far); cmd = far
+      end
       float(self, "cage " .. it.cage.PROJECT, run_in(cmd, info.project))
     end)
     if not started then self.msg = "already opening a shell there" end
@@ -2391,7 +2492,25 @@ next_need = function(self)
   if #all == 0 then self.msg = "nothing is waiting for you" .. ((self.only or self.filter ~= "") and " in this part of the list" or "") else select_item(self, all[at % #all + 1].key) end
 end
 
+-- C and a: which finished jobs are listed. The line at the bottom says what each would do now.
+function OUT.show(self, k)
+  if k == "C" then                                   -- those that failed stay: they want a look
+    self.state.hide_done = self.old or not self.state.hide_done
+    self.old = false
+    rebuild(self)
+    self.msg = self.state.hide_done and "finished jobs are hidden, also new ones; failed ones stay. C shows them again" or "finished jobs are shown"
+    return
+  end
+  self.old = not self.old
+  if self.old then
+    load_scan(self, "week")
+    if not self.slurm then self.msg = "older jobs come from Slurm, which does not answer now" end
+  end
+  rebuild(self)
+end
+
 local function clear_job(self, it)
+  if it.past then self.msg = "an older job, listed only while a shows them; a hides them again"; return end
   if it.ask then
     local k = know_of(self, it.agent)
     if not k or not k.said_id then return end        -- it is gone since the list was drawn
@@ -2530,7 +2649,7 @@ local function create(self)
   self:every(30, function() RE.load(self, start, CORRAL) end)
   self:every(10, function() load_jobs(self); load_held(self); load_know(self) end)
   self:every(15, function() load_cages(self); load_panes(self); self.host_mem = host_mem() end)
-  self:every(30, function() load_mem(self); load_scan(self, "jobs") end)
+  self:every(30, function() load_mem(self); load_scan(self, "jobs"); if self.old then load_scan(self, "week") end end)
   self:every(60, function() load_prio(self) end)
   self:every(120, function() load_scan(self, "prs"); load_stalled(self) end)
   self:after(10, function() load_stalled(self) end)
@@ -2563,7 +2682,12 @@ local function key(self, ev)
     if not short then menu_key(self, k); return self:redraw() end
     self.menu = nil                                -- its shortcuts work with the menu open too
   end
-  if U.help_key(self, k) then return self:redraw() end
+  if self.help then                                  -- the list never waits for this page: what moves in it closes the page
+    local by = ({ J = "j", K = "k", pgdn = "pgdn", pgup = "pgup", pagedown = "pagedown", pageup = "pageup" })[k]
+    if by and U.MOVE[by] then self.help = self.help + U.MOVE[by]; return self:redraw() end
+    self.help = nil
+    if not ({ j = 1, k = 1, down = 1, up = 1, home = 1, ["end"] = 1, tab = 1, ["shift+tab"] = 1, n = 1 })[k] then return self:redraw() end
+  elseif U.help_key(self, k) then return self:redraw() end
   local it = current(self)
   local half = 10
   if k == "q" then return quit(self)
@@ -2605,17 +2729,13 @@ local function key(self, ev)
   elseif k == "g" then self.by_project = not self.by_project; self.state.by_project = self.by_project; self.top = 0; rebuild(self)
   elseif k == "e" then self.state.emojis = not self.state.emojis; rebuild(self)
   elseif k == "c" and it then clear_job(self, it)
-  elseif k == "C" then                               -- those that failed stay: they want a look
-    self.state.hide_done = not self.state.hide_done
-    if self.state.hide_done then self.old = false end
-    rebuild(self)
-    self.msg = self.state.hide_done and "finished jobs are hidden, also new ones; failed ones stay. C shows them again" or "finished jobs are shown"
+  elseif k == "C" or k == "a" then OUT.show(self, k)
   elseif k == " " or k == "space" or k == "z" then FOLD.here(self)
   elseif k == "Z" then FOLD.all(self)
   elseif k == "L" then OUT.ask_login(self)
   elseif k == "R" and it then RE.menu(self, it, PROJECTS, OUT.node)
+  elseif k == "x" and it then OUT.CANCEL.menu(self, it, { host = HOST_JOB, start = start, logins = OUT.logins, refresh = OUT.fresh })
   elseif k == "u" then unclear(self)
-  elseif k == "a" then self.old = not self.old; rebuild(self)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = self.out and "asking Slurm again..." or "refreshing..."
   elseif k == "enter" and it then open_item(self, it)
   elseif k == "o" and it and it.pr then browser(self, it)
@@ -2634,12 +2754,19 @@ local function key(self, ev)
   self:redraw()
 end
 
+OUT.key = key
+
 -- The mouse: a click moves the cursor in the list or in a menu, opens a tab or goes to a related item; the wheel moves the
--- cursor in the list and scrolls the details. Nothing is opened, sent or answered by a click: that takes enter.
+-- cursor in the list and scrolls the details. A click on a key in the lines under the list presses that key; no other click
+-- opens, sends or answers anything.
 local function mouse(self, ev, view)                 -- view: the details pane, when it happened there
   if self.help then
-    if ev.kind == "wheel" then key(self, { key = (ev.dy or 0) > 0 and "j" or "k" }) end
-    return
+    if ev.kind == "wheel" then
+      if (ev.dy or 0) ~= 0 and (view or not has_view(self)) then return key(self, { key = ev.dy > 0 and "J" or "K" }) end
+    elseif ev.kind == "press" and ev.button == "left" then
+      self.help = nil
+      if view or not has_view(self) then return self:redraw() end        -- the page was what you clicked on
+    else return end
   end
   if ev.kind == "wheel" then
     local dy = ev.dy or 0

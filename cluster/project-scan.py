@@ -4,6 +4,7 @@
 usage: project-scan.py KIND PROJECTS [NAME]
 
   jobs    live Slurm jobs, and those that ended since you last looked, by project
+  week    all that ended in the last seven days, looked at or not; under "" those of no project
   repos   git checkouts: branch and number of changed files
   prs     open pull requests, and recently closed ones, of the repositories those checkouts come from (needs gh)
   files   newest figures and tables, one per folder
@@ -16,7 +17,7 @@ import fcntl, hashlib, json, os, re, stat, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 OUT = os.path.expanduser("~/.local/state/rex-cluster")
-MAX_AGE = {"jobs": 25, "repos": 55, "prs": 110, "files": 1700}      # seconds a result is shared; just under how often project.lua asks
+MAX_AGE = {"jobs": 25, "week": 60, "repos": 55, "prs": 110, "files": 1700}      # seconds a result is shared; just under how often project.lua asks
 WEEK = 7 * 86400
 DAY = 86400
 NOW = int(time.time())
@@ -102,10 +103,12 @@ def stamp(s):
         return 0
 
 
-def jobs(projects, seen):
+def jobs(projects, seen, week=False):
     owner = owner_of(projects)
     res = {p["name"]: {"since": since(seen, p["name"]), "marked": p["name"] in seen, "live": [], "ended": []} for p in projects}
-    for line in out(["squeue", "--me", "-h", "-o", "%i\t%T\t%M\t%L\t%C\t%m\t%r\t%Z\t%j"]).splitlines():
+    if week:
+        res = {name: {"since": NOW - WEEK, "live": [], "ended": []} for name in list(res) + [""]}
+    for line in [] if week else out(["squeue", "--me", "-h", "-o", "%i\t%T\t%M\t%L\t%C\t%m\t%r\t%Z\t%j"]).splitlines():
         jid, state, used, left, cpus, mem, why, folder, name = line.split("\t", 8)
         if owner(folder):
             res[owner(folder)]["live"].append({"id": jid, "state": state, "used": used, "left": left, "cpus": cpus, "mem": mem,
@@ -119,8 +122,8 @@ def jobs(projects, seen):
         if len(f) < 11:
             continue
         jid, raw, state, end, secs, user, node, code, folder, pattern, name = f
-        state, end, who = state.split(" ")[0], stamp(end), owner(folder)
-        if not who or not end or state in ("RUNNING", "PENDING", "REQUEUED") or end <= res[who]["since"]:
+        state, end, who = state.split(" ")[0], stamp(end), owner(folder) or ("" if week else None)
+        if who is None or not end or state in ("RUNNING", "PENDING", "REQUEUED") or end <= res[who]["since"]:
             continue
         # runs with the same name, and the tasks of an array, make one line
         g = groups.setdefault((who, name), {"name": name, "end": 0, "bad": {}, "ok": 0, "cancelled": 0, "bad_end": 0})
@@ -401,7 +404,7 @@ def main():
             old = None
         age = time.time() - old["at"] if old else None
         if not old or age >= (5 if force else MAX_AGE[kind]):
-            old = {"key": key, "at": time.time(), "projects": {"jobs": jobs, "repos": repos, "prs": prs, "files": files}[kind](projects, seen)}
+            old = {"key": key, "at": time.time(), "projects": {"jobs": jobs, "week": lambda p, s: jobs(p, s, True), "repos": repos, "prs": prs, "files": files}[kind](projects, seen)}
             save(path, old)
     json.dump({"at": old["at"], "projects": old["projects"]}, sys.stdout)
 
