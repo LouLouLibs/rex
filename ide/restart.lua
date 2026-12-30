@@ -265,10 +265,79 @@ function M.tick(self)
   self.ticking = nil
 end
 
+-- ------------------------------------------------------------------ a Slurm job, once more
+-- The command as Slurm recorded it, in the folder it was given in, ready to be edited; only your enter submits it. Slurm
+-- records it without its quotes, so one that would need them is not offered: "--wrap=a && b" would run b here.
+local AGAIN = [[
+printf '%s\n' "$2"
+trap 'exit 130' INT
+IFS= read -r -e -i "$1" -p '$ ' line && [ -n "$line" ] || exit 0
+trap - INT
+eval "$line"
+printf '\npress enter to close\n'; IFS= read -r _]]
+local LOOK = [[
+cd "$1" 2>/dev/null || { echo folder; exit; }
+[ -f "$2" ] || { echo script; exit; }
+[ "$(stat -Lc %Y "$2")" -gt "$(date -d "$3" +%s)" ] && echo changed || echo same]]
+local ALONE = {}                                       -- options without a value; after any other the next word is one
+for w in ("parsable hold exclusive requeue no-requeue wait test-only quiet verbose overcommit oversubscribe contiguous spread-job"):gmatch("%S+") do ALONE["--" .. w] = true end
+for w in ("H Q v W s O"):gmatch("%S") do ALONE["-" .. w] = true end
+local function script_of(line)                         -- and whether another folder was asked for
+  local value, moved = false, false
+  for w in line:gsub("^%S+", "", 1):gmatch("%S+") do
+    if value then value = false
+    elseif w:sub(1, 1) ~= "-" then return w, moved
+    elseif w ~= "-" then
+      moved = moved or w:match("^%-D") ~= nil or w:match("^%-%-chdir") ~= nil
+      value = not (ALONE[w] or w:find("=", 1, true) or w:match("^%-[^-]."))
+    end
+  end
+end
+local function short(m) return m and (m:gsub("^(%d+)%.?%d*([KMGT]).*$", "%1%2")) or "?" end
+function M.again(self, it, start, float)
+  local id = tostring(it.job):match("^%d+")
+  if self.out then self.msg = "Slurm is silent here, so nothing can be submitted now"; return end
+  if it.ran_cage then self.msg = "this ran a corral session: R starts it again from the Corral section"; return end
+  local FORMAT = "--format=JobID,State,ReqCPUS,ReqMem,Timelimit,Submit,WorkDir,SubmitLine"
+  local begun = start(self, "again " .. id, { "sacct", "-j", id, "-X", "-n", "-P", FORMAT }, function(out, err)
+    local n, cpus, f = 0, 0, nil
+    for l in (out or ""):gmatch("[^\n]+") do
+      local x = { l:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$") }
+      if x[1] then n = n + 1; cpus = cpus + (tonumber(x[3]) or 0); f = f or x end
+    end
+    if not f then self.msg = "Slurm has no record of job " .. id .. (err and ": " .. clean(err) or ""); return end
+    local dir, line = f[7], f[8]
+    if line:find("/apptainer/", 1, true) and line:find("/microvm/", 1, true) then
+      self.msg = line:find("--hold", 1, true) and "an agent submitted this through corral, for you to approve: ask an agent to do it again" .. (it.failed and " (m)" or "") or "this ran a corral session: R starts it again from the Corral section"
+      return
+    end
+    if not line:match("^%S*sbatch%s") then self.msg = "Slurm did not record how job " .. id .. " was submitted"; return end
+    local script, moved = script_of(line)
+    if line:find("--wrap", 1, true) or not line:match("^[%w%s_./,:=@%%+%[%]~-]+$") or line:find("%c") then self.msg = "Slurm recorded its command without the quotes it needs, so it cannot be repeated safely from here"; return end
+    if not script then self.msg = "its script was not a file, so there is nothing to submit again"; return end
+    if moved and script:sub(1, 1) ~= "/" then self.msg = "where it was submitted from is not recorded, and its script is only named " .. script; return end
+    start(self, "again look " .. id, { "sh", "-c", LOOK, "sh", dir, script, f[6] }, function(saw)
+      saw = (saw or ""):match("%a+")
+      if saw == "folder" then self.msg = "its folder is gone: " .. dir; return end
+      if saw == "script" then self.msg = "its script is gone: " .. script; return end
+      local t = { "Run again: " .. clean(it.name:gsub(" ×%d+$", "")) .. "  (job " .. id .. ", " .. f[2]:lower() .. ")",
+        n > 1 and ("%d tasks, %d CPU in all, %s and %s each"):format(n, cpus, short(f[4]), f[5]) or ("%d CPU, %s, %s"):format(cpus, short(f[4]), f[5]) }
+      if saw ~= "same" then t[#t + 1] = saw == "changed" and "! the script was changed after that job was submitted" or "! could not tell whether its script changed" end
+      if line:find("%s%-d") or line:find("--dependency", 1, true) then t[#t + 1] = "! it waits for earlier jobs, which are over by now" end
+      for _, j in ipairs(self.jobs or {}) do
+        if j.name and j.name == (it.over and it.over.name or it.group and it.group.name) then t[#t + 1] = "! a job of this name is in the queue already"; break end
+      end
+      t[#t + 1] = ""; t[#t + 1] = "enter submits it, ctrl+c does not; you can edit it first"; t[#t + 1] = ""
+      float(self, "run again " .. id, { shell = "none", command = { "bash", "-lic", AGAIN, "bash", line, table.concat(t, "\n") }, cwd = dir })
+    end, 10)
+  end, 20)
+  self.msg = begun and "looking up how job " .. id .. " was submitted..." or "already looking that up"
+end
+
 -- ------------------------------------------------------------------ the choice
 function M.menu(self, it, projects, node)
   local rec = it.cage and it.cage.rec
-  if not it.cage then self.msg = "R starts an ended corral session again; this is none"; return end
+  if not it.cage then self.msg = "R is for a finished job or an ended corral session"; return end
   if it.cage.live then self.msg = "this session is still running; enter goes into it"; return end
   if not rec or not rec.cmd then self.msg = "how it was started is not known: no such command in your history, and its policy file changed since"; return end
   for _, o in ipairs(self.cages or {}) do

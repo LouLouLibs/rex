@@ -1827,7 +1827,7 @@ local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "go to what needs you; again for the next one" }, { "/", "filter; Esc clears it" }, { "space", "or z: fold or open the group you are on, as a click on ▾ does" }, { "Z", "fold or open all groups" },
   { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "all jobs of the last 7 days, also cleared ones, and ended corral sessions" },
   "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
-  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "start an ended corral session again, in its panes; through a login node while Slurm is silent here" }, { "S", "a shell in the project folder" },
+  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "a finished job: its submit command, ready to run again; enter submits it. An ended corral session: start it again, in its panes" }, { "S", "a shell in the project folder" },
   { "x", "end a job, waiting or running, or a corral session; asks first" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   { "o", "an agent: its own window, here while you answer it; ctrl+q closes it, with the shells beside it; the agent goes on" },
@@ -1877,7 +1877,7 @@ local function draw(self, f)
   if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
   FOLD.hint(self, keys)
-  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
+  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.over and not it.ran_cage then keys[#keys + 1] = { "R", "run again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
   if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over and not it.past or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
@@ -1899,7 +1899,7 @@ function OUT.item_keys(self)                           -- what works on the item
   local function add(k, what) keys[#keys + 1] = { k, what, OUT.presses(self, k) } end
   if not it then return keys end
   if it.agent then add("m", it.need and "answer" or "message"); add("o", "its window, here") elseif it.failed or it.pr and it.way then add("m", "hand to an agent") end
-  if it.cage then if it.cage.live then add("s", "new shell") else add("R", "start again") end end
+  if it.cage then if it.cage.live then add("s", "new shell") else add("R", "start again") end elseif it.over and not it.ran_cage then add("R", "run again") end
   if it.pr then add("d", "gh dash"); add("t", "tuicr"); add("o", "browser") end
   if OUT.can_end(it) then add("x", "end") end
   if it.over and not it.past or it.stalled then add("c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear") end
@@ -1971,7 +1971,7 @@ local function draw_right(view, f)
   local it = current(self)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   FOLD.hint(self, keys)
-  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
+  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.over and not it.ran_cage then keys[#keys + 1] = { "R", "run again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
   if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over and not it.past or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
@@ -2767,6 +2767,7 @@ local function key(self, ev)
   elseif k == " " or k == "space" or k == "z" then FOLD.here(self)
   elseif k == "Z" then FOLD.all(self)
   elseif k == "L" then OUT.ask_login(self)
+  elseif k == "R" and it and it.over and not it.cage then RE.again(self, it, start, float)
   elseif k == "R" and it then RE.menu(self, it, PROJECTS, OUT.node)
   elseif k == "x" and it then OUT.CANCEL.menu(self, it, { host = HOST_JOB, start = start, logins = OUT.logins, refresh = OUT.fresh })
   elseif k == "u" then unclear(self)
