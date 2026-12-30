@@ -313,6 +313,38 @@ function OUT.tools(self, keys)                         -- C and a, for the line 
   add("a", self.old and ((self.jobs_running or {})["scan week"] and not self.week and "looking..." or "hide older") or "show older")
 end
 OUT.CANCEL = require("ide.cancel")
+-- An agent's own window, over the dashboard while you answer it: a second view of its pane (ide/view), which stays where it is.
+-- Every key goes to the agent but ctrl+q, which closes the window, with the shells you opened beside it (a pane that still
+-- runs something stays); so does o again.
+OUT.VIEW = C.which("rex-view")
+function OUT.viewed(self, id)                          -- the pane that shows this agent, or any agent without id
+  local v = self.state.view
+  if not v or id and v.id ~= id then return end
+  local sid = C.attach(self)
+  local l = sid and rex.call("session.list_blocks", { session_id = sid })
+  for _, b in ipairs(l and l.blocks or {}) do if b.block_id == v.block then return v.block, sid end end
+end
+function OUT.look(self, it)
+  local a = it.agent
+  local open, at = OUT.viewed(self)
+  local same = open and self.state.view.id == a.id
+  if open then
+    rex.call("com.superlogical.terminal.write", { session_id = at, block_id = open, args = { data = "\17" } })      -- ctrl+q
+    for _ = 1, 10 do rex.sleep(0.1); if not OUT.viewed(self) then break end end
+    if OUT.viewed(self) then rex.call("block.close", { session_id = at, block_id = open }) end
+    self.state.view = nil
+  end
+  if same then return end
+  local sid, err = C.attach(self)
+  if not sid then self.msg = "could not open its window here: " .. tostring(err); return end
+  local ok
+  ok, err = rex.call("session.new_layer", { session_id = sid, bounds = { 0.04, 0.04, 0.92, 0.92 }, focus = true,
+    layout = { block = { flavor = "com.superlogical.terminal.shell", label = it.name .. "  ·  ctrl+q closes",
+      options = { shell = "none", command = { "sh", "-c", OUT.HOLD, "sh", OUT.VIEW, a.session_id, a.id, sid }, env = { PATH = C.PATH, COLORTERM = "truecolor" } } } } })
+  if not ok then self.msg = "could not open its window here: " .. tostring(err); return end
+  C.hand_over(sid, ok)
+  self.state.view = { id = a.id, block = ok.block_ids[1] }
+end
 function OUT.fresh(self)                               -- after a job was ended
   if self.out then return OUT.ask_login(self, true) end
   load_jobs(self, true); load_cages(self)
@@ -1798,8 +1830,9 @@ local HELP = {
   "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "start an ended corral session again, in its panes; through a login node while Slurm is silent here" }, { "S", "a shell in the project folder" },
   { "x", "end a job, waiting or running, or a corral session; asks first" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
+  { "o", "an agent: its own window, here while you answer it; ctrl+q closes it, with the shells beside it; the agent goes on" },
   "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
-  "Other", { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
+  "Other", { "⌘P", "then type dash: back to this dashboard, from anywhere" }, { "⌥⌘[", "back to the pane you were in before" }, { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
 }
 for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question; amber: it is done, and its last message asks" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "💤  ⚠", "a running job that seems stalled: for half an hour a silent log and almost no CPU use" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
 U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "edit")
@@ -1844,7 +1877,7 @@ local function draw(self, f)
   if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
   FOLD.hint(self, keys)
-  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
   if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over and not it.past or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
@@ -1865,7 +1898,7 @@ function OUT.item_keys(self)                           -- what works on the item
   local it, keys = current(self), {}
   local function add(k, what) keys[#keys + 1] = { k, what, OUT.presses(self, k) } end
   if not it then return keys end
-  if it.agent then add("m", it.need and "answer" or "message") elseif it.failed or it.pr and it.way then add("m", "hand to an agent") end
+  if it.agent then add("m", it.need and "answer" or "message"); add("o", "its window, here") elseif it.failed or it.pr and it.way then add("m", "hand to an agent") end
   if it.cage then if it.cage.live then add("s", "new shell") else add("R", "start again") end end
   if it.pr then add("d", "gh dash"); add("t", "tuicr"); add("o", "browser") end
   if OUT.can_end(it) then add("x", "end") end
@@ -1938,7 +1971,7 @@ local function draw_right(view, f)
   local it = current(self)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
   FOLD.hint(self, keys)
-  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" } end
+  if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
   if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
   if it and (it.failed or it.pr and it.way) then keys[#keys + 1] = { "m", "hand to an agent" } end
   if it and (it.over and not it.past or it.stalled) then keys[#keys + 1] = { "c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear" } end
@@ -1960,6 +1993,7 @@ local function run_in(argv, cwd)
   return { shell = argv and "none" or nil, command = argv, cwd = cwd or C.HOME, env = argv and { PATH = C.PATH, COLORTERM = "truecolor" } or nil }
 end
 local HOLD = [["$@" || { echo; echo "press enter to close"; read -r _; }]]        -- an error stays on screen
+OUT.HOLD = HOLD
 
 select_item = function(self, key)
   for i, r in ipairs(self.rows) do
@@ -2739,6 +2773,7 @@ local function key(self, ev)
   elseif k == "r" then load_all(self, true); if it then load_view(self, it, true) end; self.msg = self.out and "asking Slurm again..." or "refreshing..."
   elseif k == "enter" and it then open_item(self, it)
   elseif k == "o" and it and it.pr then browser(self, it)
+  elseif k == "o" and it and it.agent then OUT.look(self, it)
   elseif k == "d" and it and it.pr then gh_dash(self, it)
   elseif k == "t" and it and it.pr then tuicr(self, it)
   elseif k == "s" and it and it.cage then new_shell(self, it)

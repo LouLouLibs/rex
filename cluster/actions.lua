@@ -42,14 +42,44 @@ for _, a in ipairs{
   }
 end
 
+local function open_dashboard(ctx)
+  if not ctx.session_id then error("no session to open it in", 0) end
+  local ok, err = rex.call("session.new_window", { session_id = ctx.session_id, window_label = "dashboard", layout = { block = { flavor = "com.loulou.ide.list" } } })
+  if not ok then error(tostring(err), 0) end
+end
+
 rex.action{
   name = "block_dashboard",
   title = "Open Block: Dashboard",
   description = "Jobs, corral, agents and pull requests on one screen, in a new window",
   keywords = "rex block open new ide cluster slurm corral agents pull requests overview",
+  run = open_dashboard,
+}
+
+-- Back to the dashboard from any session: the one in this session first, else the first one found; none open: a new one here.
+rex.action{
+  name = "dashboard",
+  title = "Go to Dashboard",
+  description = "Shows the open dashboard, whatever session it is in; opens one if there is none",
+  keywords = "home back ide cluster slurm corral agents pull requests overview",
   run = function(ctx)
-    if not ctx.session_id then error("no session to open it in", 0) end
-    local ok, err = rex.call("session.new_window", { session_id = ctx.session_id, window_label = "dashboard", layout = { block = { flavor = "com.loulou.ide.list" } } })
-    if not ok then error(tostring(err), 0) end
+    local all, err = rex.call("session.list", {})
+    if not all then error(tostring(err), 0) end
+    local found
+    for _, s in ipairs(all.sessions or {}) do
+      if not found or s.session_id == ctx.session_id then
+        local r = rex.call("session.list_blocks", { session_id = s.session_id })
+        for _, b in ipairs(r and r.blocks or {}) do
+          if b.flavor == "com.loulou.ide.list" or b.flavor == "com.loulou.ide.main" then found = { s.session_id, b.window_id, b.block_id }; break end
+        end
+      end
+    end
+    if not found then return open_dashboard(ctx) end
+    local ok, e = rex.call("session.focus_block", { session_id = found[1], block_id = found[3] })
+    if not ok then error(tostring(e), 0) end
+    if ctx.origin == "key" or ctx.origin == "palette" then      -- the app that asked switches to it
+      rex.client.queue("session.select", { session_id = found[1], window_id = found[2] })
+    end
   end,
 }
+rex.bind("shift+cmd+h", "dashboard")

@@ -1,0 +1,21 @@
+[package]
+name = "rex-view"
+version = "0.1.0"
+edition = "2024"
+description = "One Rex pane shown a second time, in another pane; made from avarant/rex-attach 0.3.0"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+libc = "0.2"
+rexrs = { git = "https://github.com/a10y/rexrs", rev = "780be3f9f0455c758273e57199af30bdaa145cf1", default-features = false, features = ["tokio"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util", "signal"] }
+tokio-tungstenite = "0.30"
+
+[profile.release]
+strip = true
+lto = true
