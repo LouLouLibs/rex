@@ -1,6 +1,6 @@
 (* The box for a message to an agent, in a floating pane: say DIR FILE
 
-   FILE has the agent's name, its state and what it said last, a line each, and then a draft; it is removed. Not as
+   FILE has the agent's name, its state, what it said last and the message it suggests, a line each, and then a draft; it is removed. Not as
    arguments: anyone on the machine can read those.
 
    It never types into the agent itself. Enter leaves the text in DIR/send; the dashboard (../../init.lua) takes it by
@@ -67,16 +67,19 @@ let press ~dir ~draft key { view; sure } =
   let text t = Go_on { view = { view with text = t; note = None }; sure = false } in
   let note n = Go_on { view = { view with note = Some n }; sure = false } in
   match (key : Keys.t) with
+  | Tab | Move Right when Edit.length view.text = 0 && view.idea <> "" -> text (Edit.of_string view.idea)
   | Text s | Paste s -> text (Edit.insert s view.text)
   | New_line -> text (Edit.insert "\n" view.text)
   | Move m -> text (Edit.move ~width m view.text)
   | Click (x, y) -> text (View.click ~size:(size ()) (x, y) view)
   | Delete m -> text (Edit.delete m view.text)
+  | Tab -> text view.text
+  | Enter when Edit.length view.text = 0 && view.idea <> "" -> note "tab first takes the suggestion, then enter sends it"
   | Enter when Edit.is_blank view.text -> note "nothing written yet"
   | Enter -> (
       show ~waiting:true { view with note = Some "sending..." };
       match send dir view.text with Sent -> Close | Refused why -> note why)
-  | Esc when Edit.length view.text = 0 || Edit.equal_text view.text draft || sure -> Close
+  | Esc when Edit.length view.text = 0 || Edit.equal_text view.text draft || Edit.equal_text view.text (Edit.of_string view.idea) || sure -> Close
   | Esc -> Go_on { view = { view with note = Some "esc again throws this text away" }; sure = true }
 
 let rec loop ~dir ~draft pending state =
@@ -111,10 +114,10 @@ let from_file file =
   let s = read file in
   ignore (remove file);
   match String.split_on_char '\n' s with
-  | name :: about :: status :: draft -> (name, about, status, String.concat "\n" draft)
-  | _ -> ("", "", "", "")
+  | name :: about :: status :: idea :: draft -> (name, about, status, idea, String.concat "\n" draft)
+  | _ -> ("", "", "", "", "")
 
-let run dir (name, about, status, draft) =
+let run dir (name, about, status, idea, draft) =
       let stop = Sys.Signal_handle (fun _ -> raise Exit) in
       List.iter (fun s -> Sys.set_signal s stop) [ Sys.sighup; Sys.sigterm ];
       Sys.set_signal Sys.sigwinch (Signal_handle ignore);
@@ -134,7 +137,7 @@ let run dir (name, about, status, draft) =
       write (dir ^ "/pid") (string_of_int (Unix.getpid ()));
       let title = String.map (fun c -> if c = '\n' then ' ' else c) (Edit.to_string (Edit.of_string name)) in
       out ("\x1b]2;Message to " ^ title ^ "\x07\x1b[?1049h\x1b[2J\x1b[?2004h\x1b[>1u\x1b[?1000h\x1b[?1006h");
-      loop ~dir ~draft "" { view = { name; about; status; text = draft; note = None }; sure = false }
+      loop ~dir ~draft "" { view = { name; about; status; idea; text = draft; note = None }; sure = false }
       with Exit -> ())
 
 let () =

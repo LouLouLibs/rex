@@ -1680,8 +1680,8 @@ local function draw_view(self, f, at)
   end
   if s.path then f:print(x + 1, y + 1, on(BAND, HEX.dim)(fit(s.path:match("[^/]*$"), f.width - x - 1))) end
 
-  -- what belongs with it, at the bottom, each with a digit to go there
-  local rel = related(self, it)
+  -- what belongs with it, at the bottom, each with a digit to go there; 0 turns it on and off
+  local rel = self.state.related and related(self, it) or {}
   self.links = {}
   local above = y + (f.height >= 24 and 2 or 1)
   local _, body = f:cut_top(above)
@@ -1826,8 +1826,8 @@ end
 local HELP = {
   "Left: the list", { "j/k", "down, up" }, { "Tab", "next section; shift-Tab the one before" }, { "n", "go to what needs you; again for the next one" }, { "/", "filter; Esc clears it" }, { "space", "or z: fold or open the group you are on, as a click on ▾ does" }, { "Z", "fold or open all groups" },
   { "p", "only one project; again for the next one" }, { "g", "sections by project, or by kind" }, { "c", "clear a finished job, an agent's question or the mark of a stalled job; u brings it back" }, { "C", "hide all finished jobs, except failed ones; again to show them" }, { "a", "all jobs of the last 7 days, also cleared ones, and ended corral sessions" },
-  "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "1-9", "go to a related item" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
-  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "a PR in gh dash" }, { "t", "a PR in tuicr" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "a finished job: its submit command, ready to run again; enter submits it. An ended corral session: start it again, in its panes" }, { "S", "a shell in the project folder" },
+  "Right: the details", { "h/l", "previous, next tab" }, { "J/K", "scroll; also PgUp/PgDn" }, { "0", "show or hide what is related" }, { "1-9", "go to a related item, while they show" }, { "b", "back to where you were" }, { "v", "in a narrow pane: list or details" }, { "< >", "move the divider left, right; = puts it back" },
+  "Open", { "enter", "choose how to open it. Agent: go to its pane. Held job: approve" }, { "d", "gh dash: on a PR, or in the folder of an agent, a job or a corral session" }, { "t", "its diff in tuicr: a PR, or what changed in that folder" }, { "o", "a PR in your browser" }, { "s", "a new shell in a corral session" }, { "R", "a finished job: its submit command, ready to run again; enter submits it. An ended corral session: start it again, in its panes" }, { "S", "a shell in the project folder" },
   { "x", "end a job, waiting or running, or a corral session; asks first" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   { "o", "an agent: its own window, here while you answer it; ctrl+q closes it, with the shells beside it; the agent goes on" },
@@ -1884,7 +1884,7 @@ local function draw(self, f)
   if wide or not self.single then OUT.tools(self, keys) end
   if not wide then keys[#keys + 1] = { "v", self.single and "list" or "details" } end
   if it and #tabs_of(it) > 1 then keys[#keys + 1] = { "h/l", "tabs" } end
-  for _, k in ipairs{ { "J/K", "scroll" }, { "1-9", "related" }, { "n", "needs you" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
+  for _, k in ipairs{ { "J/K", "scroll" }, OUT.rel_key(self), { "n", "needs you" }, { "p", "project" }, { "g", self.by_project and "by kind" or "by project" }, { "/", "filter" }, { "< >", "divider" }, { "?", "all keys" }, { "q", "close" } } do keys[#keys + 1] = k end
   show_keys(foot, 1, { 0, f.height - 1, spots, bg = BAR }, unpack(keys))
 end
 
@@ -1893,6 +1893,7 @@ end
 local LISTS = {}                                     -- list blocks by id
 local function has_view(self) return self.view ~= nil end
 
+function OUT.rel_key(self) return self.state.related and { "0-9", "related" } or { "0", "related" } end
 function OUT.presses(self, k) return function() OUT.key(self, { key = k }) end end
 function OUT.item_keys(self)                           -- what works on the item the cursor is on
   local it, keys = current(self), {}
@@ -1900,7 +1901,7 @@ function OUT.item_keys(self)                           -- what works on the item
   if not it then return keys end
   if it.agent then add("m", it.need and "answer" or "message"); add("o", "its window, here") elseif it.failed or it.pr and it.way then add("m", "hand to an agent") end
   if it.cage then if it.cage.live then add("s", "new shell") else add("R", "start again") end elseif it.over and not it.ran_cage then add("R", "run again") end
-  if it.pr then add("d", "gh dash"); add("t", "tuicr"); add("o", "browser") end
+  if it.pr then add("d", "gh dash"); add("t", "tuicr"); add("o", "browser") elseif #OUT.folders(self, it) > 0 then add("t", "diff"); add("d", "gh dash") end
   if OUT.can_end(it) then add("x", "end") end
   if it.over and not it.past or it.stalled then add("c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear") end
   local group, open = FOLD.at(self)
@@ -1969,7 +1970,7 @@ local function draw_right(view, f)
   if self.msg then OUT.say(self, foot, f.width - 2); return end
   if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
-  local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, { "1-9", "related" } }
+  local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, OUT.rel_key(self) }
   FOLD.hint(self, keys)
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.over and not it.ran_cage then keys[#keys + 1] = { "R", "run again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
   if OUT.can_end(it) then keys[#keys + 1] = { "x", "end" } end
@@ -2114,6 +2115,44 @@ end
 local function tuicr(self, it)
   float(self, "tuicr #" .. it.pr.number, run_in{ "sh", "-c", HOLD, "sh", C.which("tuicr"), "pr", it.pr.repo .. "#" .. it.pr.number })
 end
+-- The same two for anything else: in the repository it works in. The first folder that is in one counts: where the agent is
+-- now (its worktree), where the job was started, then the project's own folders, or the worktree.main in them.
+OUT.REPO = [[
+IFS=:; for b in $PATH; do [ -d "${b%/*}/share/gh/extensions/gh-dash" ] && { export XDG_DATA_HOME="${b%/*}/share"; break; }; done; unset IFS
+tool=$1; shift
+for d in "$@"; do
+  top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null || git -C "$d/worktree.main" rev-parse --show-toplevel 2>/dev/null) && cd "$top" && { if [ "$tool" = gh ]; then gh dash; else "$tool" --no-update-check; fi && exit; no=1; break; }
+done
+[ -n "$no" ] || { echo "none of these folders is in a git repository:"; printf '  %s\n' "$@"; }
+echo; echo "press enter to close"; read -r _]]
+function OUT.cage_root(cage)                            -- the folder that is /work in a container; corral ls gives only its name
+  if not cage then return end
+  if cage.cage.rec and cage.cage.rec.project then return cage.cage.rec.project end
+  for _, p in ipairs(PROJECTS) do for _, d in ipairs(p.paths or {}) do if d:match("[^/]*$") == cage.cage.PROJECT then return d end end end
+  return cage.slurm and cage.slurm.dir
+end
+function OUT.folders(self, it)
+  local out, seen = {}, {}
+  local function add(d)
+    if type(d) == "string" and d:sub(1, 1) == "/" and not seen[d] then out[#out + 1] = d; seen[d] = true end
+  end
+  if it.agent then
+    local k = know_of(self, it.agent)
+    local dir, root = k and k.cwd, OUT.cage_root((container_of(self, it.agent)))
+    local rest = type(dir) == "string" and (dir == "/work" and "" or dir:match("^/work(/.*)$"))
+    if rest then add(root and root .. rest) else add(dir) end
+    add(root)
+  end
+  if it.cage then add(OUT.cage_root(it)) end
+  add(it.slurm and it.slurm.dir); add(it.over and it.over.dir)
+  for _, p in ipairs(PROJECTS) do if p.name == it.project then for _, d in ipairs(p.paths or {}) do add(d) end end end
+  return out
+end
+function OUT.in_repo(self, it, what)
+  local dirs = OUT.folders(self, it)
+  if #dirs == 0 then self.msg = "its folder is not known"; return end
+  float(self, (what == "gh" and "gh dash" or "diff") .. "  ·  " .. (it.short or it.name), run_in({ "bash", "-c", OUT.REPO, "bash", what == "gh" and "gh" or C.which("tuicr"), unpack(dirs) }))
+end
 local function browser(self, it) float(self, "open", run_in{ "sh", "-c", HOLD, "sh", C.which("rex"), "open", it.pr.url }) end
 
 -- ------------------------------------------------------------------ answering agents
@@ -2230,9 +2269,10 @@ local function question_on(vt, app)
   return q
 end
 
--- Whether a row with its colors has text you typed. A suggestion is dim, except for its first letter under the cursor.
+-- Whether a row with its colors has text you typed; if not, what it suggests. A suggestion is dim, except for its first
+-- letter under the cursor.
 local function typed_text(raw)
-  local dim, rev, pos, faint, under = false, false, 1, 0, 0
+  local dim, rev, pos, faint, under, seen = false, false, 1, 0, 0, {}
   while pos <= #raw do
     local codes, e = raw:match("^\27%[([%d;:]*)m()", pos)
     if codes then
@@ -2254,14 +2294,16 @@ local function typed_text(raw)
       if ch ~= " " and ch ~= "\194\160" then
         if dim then faint = faint + 1 elseif rev then under = under + 1 else return true end
       end
+      seen[#seen + 1] = ch == "\194\160" and " " or ch
       pos = after
     end
   end
-  return under > 1 or under == 1 and faint == 0
+  return under > 1 or under == 1 and faint == 0, (table.concat(seen):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
 end
 
 -- Whether a message can be typed: an input box that is there, empty, and the last thing on the screen but for a few
--- rows of status. A shell prompt is not one.
+-- rows of status. A shell prompt is not one. Second: the message Claude suggests there, in dim text, if it does.
+local NO_IDEA = { '^Try "', "^Press up to edit", "^Message @" }      -- dim too, but not a message to send
 local function box_on(vt, app)
   local rows, raw = plain_rows(vt)
   local unsent = "there is unsent text in its input box"
@@ -2271,15 +2313,19 @@ local function box_on(vt, app)
       local claude = is_rule(rows[i - 1])
       if not claude and not (app:find("codex", 1, true) and mark == "›" and rows[i]:sub(1, #mark) == mark) then break end
       if rest:match("^%s*%d+%.%s") and not is_rule(rows[i + 1]) then break end
-      if claude and not is_rule(rows[i + 1]) or not claude and (rows[i + 1] or "") ~= "" then return nil, unsent end
-      if rest:match("%S") and typed_text(raw[i]:sub(select(2, raw[i]:find(mark, 1, true)) + 1)) then return nil, unsent end
+      local last = i                                 -- a long suggestion goes on in the next rows
+      while claude and rows[last + 1] and not is_rule(rows[last + 1]) do last = last + 1 end
+      if last == #rows and claude or not claude and (rows[i + 1] or "") ~= "" then return nil, unsent end
+      local typed, idea = typed_text(raw[i]:sub(select(2, raw[i]:find(mark, 1, true)) + 1) .. (last > i and " " .. table.concat(raw, " ", i + 1, last) or ""))
+      if typed or last > i and idea == "" then return nil, unsent end
+      for _, p in ipairs(NO_IDEA) do if idea:find(p) then idea = "" end end
       local below, blocks = 0, 0                     -- rows below the box, and how many groups they form
-      for j = i + (claude and 2 or 1), #rows do
-        if rows[j] ~= "" then below = below + 1; if j == i + 2 and claude or rows[j - 1] == "" then blocks = blocks + 1 end end
+      for j = last + (claude and 2 or 1), #rows do
+        if rows[j] ~= "" then below = below + 1; if j == last + 2 and claude or rows[j - 1] == "" then blocks = blocks + 1 end end
       end
       if not claude and blocks > 1 then return nil, unsent end
       if below > 8 then return nil, "something else is below its input box" end
-      return true
+      return true, claude and clean(idea) or ""      -- Codex only has a fixed text there
     end
   end
   return nil, "its input box is not on its screen"
@@ -2315,7 +2361,7 @@ local function box_open(self)
   return false
 end
 
-local function message(self, it, before, last, draft)
+local function message(self, it, before, last, draft, idea)
   local sid, err = C.attach(self)
   if not sid then self.msg = tostring(err); return end
   if box_open(self) then
@@ -2334,7 +2380,7 @@ local function message(self, it, before, last, draft)
   local file = dir:gsub("say%-", "about-", 1)      -- what it shows: anyone on this machine can read a command line
   local f = io.open(file, "w")
   if not f then self.msg = "could not write to /tmp"; return end
-  f:write(table.concat({ it.name, about, it.ask or clean(a.text), draft or "" }, "\n")); f:close()
+  f:write(table.concat({ it.name, about, it.ask or clean(a.text), idea or "", draft or "" }, "\n")); f:close()
   local argv = { unpack(SAY) }
   argv[#argv + 1], argv[#argv + 2] = dir, file
   local made
@@ -2389,7 +2435,7 @@ local function talk(self, it)
   end
   local fine, no = box_on(vt, it.agent.app or "")
   if not fine then self.msg = (WAITS[it.agent.what] and why or no) .. "; enter goes to its pane"; return end
-  message(self, it, who, last)
+  message(self, it, who, last, nil, no)
 end
 
 -- A failed job, or a pull request with something in the way, goes to an agent as a draft in the message box.
@@ -2743,6 +2789,7 @@ local function key(self, ev)
   elseif k:match("^[1-9]$") then
     local key = self.links[tonumber(k)]
     if key then go_to(self, key) end
+  elseif k == "0" then self.state.related = not self.state.related or nil
   elseif k == "b" or k == "backspace" then
     local key = table.remove(self.back)
     if key and select_item(self, key) then table.remove(self.back) end
@@ -2777,6 +2824,7 @@ local function key(self, ev)
   elseif k == "o" and it and it.agent then OUT.look(self, it)
   elseif k == "d" and it and it.pr then gh_dash(self, it)
   elseif k == "t" and it and it.pr then tuicr(self, it)
+  elseif (k == "d" or k == "t") and it then OUT.in_repo(self, it, k == "d" and "gh" or "diff")
   elseif k == "s" and it and it.cage then new_shell(self, it)
   elseif k == "m" and it then
     if it.agent then talk(self, it) elseif can_hand(it) then hand_over(self, it) else self.msg = "m writes to an agent: from an agent, a failed job, or a pull request with a problem" end

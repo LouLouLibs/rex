@@ -7,10 +7,10 @@ def gone(pid,t):
         if os.waitpid(pid,os.WNOHANG)[0]: return True
         time.sleep(.05)
     return False
-def run(name,keys,reply="ok",want=None,cols=60,rows=9,draft=None):
+def run(name,keys,reply="ok",want=None,cols=60,rows=9,draft=None,idea=""):
     if ONLY not in ("all",name): return
     d=f"{T}/say-{name}"; shutil.rmtree(d,ignore_errors=True)
-    open(d+".about","w").write("An agent\nidle for 2m\nstatus\n"+(draft or ""))
+    open(d+".about","w").write("An agent\nidle for 2m\nstatus\n"+idea+"\n"+(draft or ""))
     pid,fd=pty.fork()
     if pid==0:
         time.sleep(.2); os.execv(PROG[0],PROG+[d,d+".about"])
@@ -59,3 +59,11 @@ run("draftesc",[b"\x1b"],draft="from a file",want=([],True))
 run("wide",["日本語テキスト".encode()*6,b"\x1b[A",b"!",b"\r"],cols=30,want=(None,True))
 run("click",[b"one two\nthree",b"\x1b[<0;8;4M\x1b[<0;8;4m",b"X",b"\x1b[<0;30;5M",b"Y",b"\x1b[<65;7;4M",b"Z",b"\x1b[<0;5;9M",b"!",b"\r"],want=(["one Xtwo\nthreeYZ!"],True))
 run("words",[b"one two three",b"\x1bb",b"\x1b[1;5D",b"X",b"\x1bf",b"Y",b"\x15",b"Z",b"\x0b",b"\r"],want=(["Z"],True))
+run("idea",[b"\t",b"!",b"\r"],idea="yes, go on",want=(["yes, go on!"],True))
+run("ideakitty",[b"\x1b[9u",b"\x1b[13u"],idea="yes, go on",want=(["yes, go on"],True))
+run("idearight",[b"\x1b[C",b"\r"],idea="yes, go on",want=(["yes, go on"],True))
+run("ideaenter",[b"\r"],idea="yes, go on",want=([],False))
+run("ideatyped",[b"no",b"\t",b"\r"],idea="yes, go on",want=(["no"],True))
+run("ideaesc",[b"\x1b"],idea="yes, go on",want=([],True))
+run("ideatakenesc",[b"\t",b"\x1b"],idea="yes, go on",want=([],True))
+run("idealong",[b"\t",b"\r"],idea="word "*60+"end",want=(["word "*60+"end"],True))

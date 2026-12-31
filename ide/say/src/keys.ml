@@ -1,4 +1,4 @@
-type t = Text of string | Paste of string | Enter | New_line | Esc | Move of Edit.motion | Delete of Edit.motion | Click of int * int
+type t = Text of string | Paste of string | Enter | Tab | New_line | Esc | Move of Edit.motion | Delete of Edit.motion | Click of int * int
 
 let paste_start = "\x1b[200~"
 let paste_end = "\x1b[201~"
@@ -23,6 +23,7 @@ let ctrl = function
   | 'k' -> Some (Delete End)
   | 'j' -> Some New_line
   | 'm' -> Some Enter
+  | 'i' -> Some Tab
   | 'c' -> Some Esc
   | _ -> None
 
@@ -44,6 +45,7 @@ let sequence params last =
   match (last, code) with
   | 'u', 13 -> Some (if mods <> 0 then New_line else Enter)
   | 'u', 27 -> Some Esc
+  | 'u', 9 when mods = 0 -> Some Tab
   | 'u', 127 -> Some (Delete (if mods <> 0 then Word_left else Left))
   | 'u', c when c < 128 && mods land 4 <> 0 -> ctrl (Char.lowercase_ascii (Char.chr (max 0 c)))
   | 'u', c when c < 128 && mods land 2 <> 0 -> alt (Char.lowercase_ascii (Char.chr (max 0 c)))

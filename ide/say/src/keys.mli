@@ -5,6 +5,7 @@ type t =
   | Text of string  (** typed *)
   | Paste of string
   | Enter
+  | Tab
   | New_line
   | Esc
   | Move of Edit.motion

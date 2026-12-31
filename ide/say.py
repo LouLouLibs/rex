@@ -1,6 +1,6 @@
 # The box for a message to an agent, in a floating pane: say.py DIR FILE
-# (a program and not a Lua block, because Rex gives pastes only to terminals). FILE has the agent's name, its state and what it said
-# last, a line each, then a draft; it is removed. Not as arguments: anyone on the machine can read those.
+# (a program and not a Lua block, because Rex gives pastes only to terminals). FILE has the agent's name, its state, what it said
+# last and the message it suggests, a line each, then a draft; it is removed. Not as arguments: anyone on the machine can read those.
 #
 # It never types into the agent itself. Enter leaves the text in DIR/send; init.lua takes it (renames it), checks the
 # agent's screen, sends it, and answers in DIR/reply: "ok", or why nothing was sent. Then the text is still here.
@@ -8,7 +8,8 @@ import codecs, os, re, select, shutil, signal, sys, termios, time, tty, unicoded
 
 DIR, FILE = sys.argv[1:]
 with open(FILE, encoding="utf-8", errors="replace", newline="") as f:
-    NAME, ABOUT, STATUS, DRAFT = (f.read().split("\n", 3) + [""] * 4)[:4]
+    NAME, ABOUT, STATUS, IDEA, DRAFT = (f.read().split("\n", 4) + [""] * 5)[:5]
+IDEA = "".join(c for c in IDEA if unicodedata.category(c) != "Cc")
 os.remove(FILE)
 WAIT = 15                                            # seconds for init.lua to take the text
 text, pos, note, sure = [], 0, None, False
@@ -28,7 +29,7 @@ def fit(s, w):
     return out
 
 
-def rows(w):
+def rows(w, text=text):
     """The text in rows of at most w cells, broken between words: [(first, past the last), ...]"""
     out, start, used, space = [], 0, 0, None
     for i, c in enumerate(text):
@@ -64,13 +65,16 @@ def draw(waiting=False):
     top = max(0, min(at - room // 2, len(all_rows) - room))
     y = len(lines) + at - top + 1
     x = 4 + sum(wide(c) for c in text[all_rows[at][0]:pos])
+    idea = [] if text else rows(w - 5, IDEA) if IDEA else []
     for i in range(top, top + room):
-        if i < len(all_rows):
+        if idea:
+            lines.append(" \x1b[38;5;215m%s\x1b[38;5;243m %s\x1b[0m" % (" " if i else "❯", IDEA[slice(*idea[i])]) if i < len(idea) else "")
+        elif i < len(all_rows):
             a, b = all_rows[i]
             lines.append(" \x1b[38;5;215m%s\x1b[0m %s" % ("❯" if i == 0 else "↑" if i == top else " ", "".join(text[a:b])))
         else:
             lines.append("")
-    foot = "\x1b[38;5;214m" + fit(note, w - 2) if note else "\x1b[38;5;243m" + fit("enter send   shift+enter or ctrl+j new line   esc close", w - 2)
+    foot = "\x1b[38;5;214m" + fit(note, w - 2) if note else "\x1b[38;5;243m" + fit("tab use this suggestion   or type your own   esc close" if idea else "enter send   shift+enter or ctrl+j new line   esc close", w - 2)
     lines.append(" " + foot + "\x1b[0m")
     out = "\x1b[?25l" + "".join("\x1b[%d;1H%s\x1b[K" % (i + 1, l) for i, l in enumerate(lines[:h]))
     if not waiting:
@@ -174,7 +178,12 @@ def key(k):
     global pos, note, sure
     was_sure, sure, note = sure, False, None
     line = lambda i: max(j for j in range(i + 1) if j == 0 or text[j - 1] == "\n")
-    if k == "enter":
+    if k in ("tab", "right") and IDEA and not text:
+        insert(IDEA)
+    elif k == "enter":
+        if IDEA and not text:
+            note = "tab first takes the suggestion, then enter sends it"
+            return False
         if not "".join(text).strip():
             note = "nothing written yet"
             return False
@@ -182,7 +191,7 @@ def key(k):
     elif k == "newline":
         insert("\n")
     elif k == "esc":
-        if text and text != draft and not was_sure:
+        if text and text != draft and "".join(text) != IDEA and not was_sure:
             sure, note = True, "esc again throws this text away"
             return False
         return True
@@ -225,9 +234,9 @@ def key(k):
 
 
 CTRL = {"a": "home", "e": "end", "b": "left", "f": "right", "p": "up", "n": "down", "h": "backspace", "d": "delete",
-        "w": "cut word", "u": "cut line", "k": "cut rest", "j": "newline", "m": "enter", "c": "esc"}
+        "w": "cut word", "u": "cut line", "k": "cut rest", "j": "newline", "m": "enter", "i": "tab", "c": "esc"}
 CSI = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end", "1~": "home", "3~": "delete", "4~": "end", "7~": "home", "8~": "end"}
-KITTY = {13: "enter", 27: "esc", 127: "backspace", 9: None}
+KITTY = {13: "enter", 27: "esc", 127: "backspace", 9: "tab"}
 
 
 def named(seq):
@@ -241,6 +250,8 @@ def named(seq):
         code = n[0] if n else 0
         if code == 13:
             return "newline" if mod else "enter"
+        if code == 9 and mod:
+            return None
         if code == 127 and mod:
             return "cut word"
         if code in KITTY:

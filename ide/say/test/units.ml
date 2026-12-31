@@ -35,7 +35,7 @@ let () =
             rows;
           check "last row" (rows.(Array.length rows - 1).last = Edit.length t);
           for h = 1 to 12 do
-            let view = { View.name = "x\x1by"; about = "z"; status = "s\nt"; text = t; note = None } in
+            let view = { View.name = "x\x1by"; about = "z"; status = "s\nt"; idea = "do \x1b this " ^ s; text = t; note = None } in
             let picture, (x, y) = View.draw ~size:(width, h) view in
             check "cursor in the box" (x >= 0 && x < max 10 width && y >= 0 && y < max 3 h);
             check "height" (Notty.I.height picture = max 3 h)
@@ -43,7 +43,7 @@ let () =
           (* a click on the cursor leaves it there, wherever it is *)
           List.iter
             (fun m ->
-              let view = { View.name = "x"; about = ""; status = "s"; text = Edit.move ~width m t; note = None } in
+              let view = { View.name = "x"; about = ""; status = "s"; idea = ""; text = Edit.move ~width m t; note = None } in
               List.iter
                 (fun h ->
                   let size = (width + 5, h) in
@@ -56,6 +56,7 @@ let () =
         [ 5; 12; 40 ])
     samples;
   check "enter" (keys "\r\x1b[13u" = [ Enter; Enter ]);
+  check "tab" (keys "\t\x1b[9u\x1b[9;2u\x1b[Z" = [ Tab; Tab ]);
   check "new line" (keys "\n\x1b[13;2u\x1b\r\x1b[106;5u" = [ New_line; New_line; New_line; New_line ]);
   check "caps lock" (keys "\x1b[13;65u" = [ Enter ]);
   check "arrows" (keys "\x1b[A\x1bOB\x1b[1;5D" = [ Move Up; Move Down; Move Word_left ]);

@@ -1,7 +1,7 @@
 open Notty
 open Notty.Infix
 
-type t = { name : string; about : string; status : string; text : Edit.t; note : string option }
+type t = { name : string; about : string; status : string; idea : string; text : Edit.t; note : string option }
 
 let orange = A.(fg (rgb_888 ~r:255 ~g:175 ~b:95))
 let amber = A.(fg (rgb_888 ~r:255 ~g:175 ~b:0))
@@ -39,8 +39,13 @@ let draw ~size t =
   let above, room, top = layout ~columns ~height t in
   let rows = Edit.rows ~width:(text_width columns) t.text in
   let y, x = Edit.cursor rows t.text in
+  let idea = if Edit.length t.text = 0 then Edit.of_string t.idea else Edit.empty in
+  let ideas = Edit.rows ~width:(text_width columns) idea in
   let row i =
-    if i >= Array.length rows then I.void 0 1
+    if Edit.length idea > 0 then
+      if i >= Array.length ideas then I.void 0 1
+      else I.string orange (if i = 0 then "❯" else " ") <|> I.void 1 1 <|> I.string gray (Edit.row_text idea ideas.(i))
+    else if i >= Array.length rows then I.void 0 1
     else
       let mark = if i = 0 then "❯" else if i = top then "↑" else " " in
       I.string orange mark <|> I.void 1 1 <|> I.string A.empty (Edit.row_text t.text rows.(i))
@@ -48,6 +53,7 @@ let draw ~size t =
   let foot =
     match t.note with
     | Some n -> line amber n
+    | None when Edit.length idea > 0 -> line gray "tab use this suggestion   or type your own   esc close"
     | None -> line gray "enter send   shift+enter or ctrl+j new line   esc close"
   in
   let lines = List.map (fit (columns - 2)) head @ List.init room (fun i -> row (top + i)) @ [ fit (columns - 2) foot ] in

@@ -4,6 +4,7 @@ type t = {
   name : string;  (** the agent *)
   about : string;
   status : string;  (** what it said last *)
+  idea : string;  (** the message the agent suggests, or nothing: shown while there is no text *)
   text : Edit.t;
   note : string option;  (** takes the place of the keys at the bottom *)
 }
