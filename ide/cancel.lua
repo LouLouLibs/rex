@@ -52,6 +52,6 @@ function M.menu(self, it, ctx)
     end, 70)
     self.msg = ok == false and "it is being ended already" or "ending " .. label .. "..."
   end }
-  self.menu, self.single, self.scroll = m, true, 0
+  self.choice, self.single, self.scroll = m, true, 0
 end
 return M

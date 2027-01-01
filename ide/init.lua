@@ -305,11 +305,11 @@ function OUT.ask_login(self, quiet)                    -- quiet: says nothing, s
   end, 90)
 end
 
-function OUT.tools(self, keys)                         -- C and a, for the line with the keys; a click presses them as well
+function OUT.tools(self, keys, short)                         -- C and a, for the line with the keys; a click presses them as well
   local done = false
   for _, it in ipairs(self.items) do done = done or it.over ~= nil end
   local function add(k, what) keys[#keys + 1] = { k, what, function() OUT.show(self, k) end } end
-  if done or self.state.hide_done then add("C", self.state.hide_done and not self.old and "show finished" or "hide finished") end
+  if done or self.state.hide_done then add("C", (self.state.hide_done and not self.old and "show " or "hide ") .. (short and "done" or "finished")) end
   add("a", self.old and ((self.jobs_running or {})["scan week"] and not self.week and "looking..." or "hide older") or "show older")
 end
 OUT.CANCEL = require("ide.cancel")
@@ -612,7 +612,7 @@ local function settle(self)
     if self.settled then self.scroll = 0 end
     self.settled, self.tabs.job, self.links = key, nil, {}
   end
-  if self.menu and self.menu.key ~= key then self.menu, self.msg = nil, "that one is gone from the list" end
+  if self.choice and self.choice.key ~= key then self.choice, self.msg = nil, "that one is gone from the list" end
 end
 
 -- What a heading counts: for jobs, live and finished apart.
@@ -1263,8 +1263,8 @@ end
 local HEAVY = { ["✓"] = "✔", ["✗"] = "✘", ["+"] = "✚" }      -- bold shapes, where there are any
 -- What a click does, by place: { x1, y1, x2, y2, what }, noted while drawing, because a frame does not know where in the block
 -- it sits. at is that place: { dx, dy, the block's list of spots }. Each keeps what was drawn there, in case rows move meanwhile.
-local function spot(at, x1, y1, x2, y2, what)
-  if at then local l = at[3]; l[#l + 1] = { at[1] + x1, at[2] + y1, at[1] + x2, at[2] + y2, what } end
+local function spot(at, x1, y1, x2, y2, what, key)     -- key: of the item, for a row of the list
+  if at then local l = at[3]; l[#l + 1] = { at[1] + x1, at[2] + y1, at[1] + x2, at[2] + y2, what, key } end
 end
 
 local function draw_icon(f, x, y, it, bg)              -- the small symbol of an item, or its emoji; returns where it ends
@@ -1431,7 +1431,7 @@ local function draw_list(self, f, at)
     elseif r.it then
       local it, sel = r.like or r.it, self.top + y == self.cur
       local key = r.it.key
-      spot(at, 1, y, f.width, y, function() select_item(self, key) end)
+      spot(at, 1, y, f.width, y, function() select_item(self, key) end, key)
       local bg = sel and SEL or nil
       if sel then f:print(1, y, on(SEL)((" "):rep(f.width))); f:print(1, y, on(SEL, HEX.key, true)("▌")) end
       local x = 3
@@ -1705,8 +1705,8 @@ local function draw_view(self, f, at)
     end
   end
 
-  if self.menu and self.menu.key == it.key and self.menu.ask then      -- an agent's question: in full, or no answering from here
-    local m, w, all = self.menu, body.width - 3, {}
+  if self.choice and self.choice.key == it.key and self.choice.ask then      -- an agent's question: in full, or no answering from here
+    local m, w, all = self.choice, body.width - 3, {}
     for _, l in ipairs(wrap_parts(script_lines(table.concat(m.ask.lead, "\n")), w)) do all[#all + 1] = { l } end
     all[#all + 1] = { {} }
     for i, o in ipairs(m) do
@@ -1719,7 +1719,7 @@ local function draw_view(self, f, at)
       local l = all[y + skip - (m.seen and 0 or 1)]
       if l[2] then
         local sel = l[2] == m.cur
-        spot(at, 1, above + y, f.width, above + y, function() if self.menu == m then m.cur = l[2] end end)      -- a click never answers, enter does
+        spot(at, 1, above + y, f.width, above + y, function() if self.choice == m then m.cur = l[2] end end)      -- a click never answers, enter does
         if sel then body:print(1, y, on(SEL)((" "):rep(body.width))) end
         if l[3] then body:print(2, y, on(sel and SEL or "", HEX.key, true)(tostring(l[2]))) end
         body:print(5, y, on(sel and SEL or "", nil, sel)(l[1][1][1]))
@@ -1727,12 +1727,12 @@ local function draw_view(self, f, at)
     end
     return
   end
-  if self.menu and self.menu.key == it.key then
-    body:print(2, 1, S.label(self.menu.title))
-    for i, o in ipairs(self.menu) do
+  if self.choice and self.choice.key == it.key then
+    body:print(2, 1, S.label(self.choice.title))
+    for i, o in ipairs(self.choice) do
       if i + 2 > body.height then break end
-      local sel, m = i == self.menu.cur, self.menu
-      spot(at, 1, above + i + 2, f.width, above + i + 2, function() if self.menu == m then m.cur = i end end)
+      local sel, m = i == self.choice.cur, self.choice
+      spot(at, 1, above + i + 2, f.width, above + i + 2, function() if self.choice == m then m.cur = i end end)
       if sel then body:print(1, i + 2, on(SEL)((" "):rep(body.width))) end
       local at = body:print(2, i + 2, on(sel and SEL or "", HEX.key, true)(i < 10 and i .. " " or "  "))
       local w = body.width - at - 1
@@ -1831,10 +1831,25 @@ local HELP = {
   { "x", "end a job, waiting or running, or a corral session; asks first" },
   { "m", "an agent: answer its question, or send it a message" }, { "m", "a failed job or a PR to fix: hand it to an agent" },
   { "o", "an agent: its own window, here while you answer it; ctrl+q closes it, with the shells beside it; the agent goes on" },
-  "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" },
-  "Other", { "⌘P", "then type dash: back to this dashboard, from anywhere" }, { "⌥⌘[", "back to the pane you were in before" }, { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
+  "Mouse", { "click", "a row, a tab or a related item: go there. An answer: marks it, enter sends" }, { "wheel", "moves in the list, scrolls the details" }, { "right", "a right click on a row: what you can do with it" },
+  "Other", { "⌘P", "then type dash: back to this dashboard, from anywhere. While you are in it, what these keys do is there too, by name" }, { "⌥⌘[", "back to the pane you were in before" }, { "e", "small symbols, or emojis" }, { "r", "refresh now" }, { "L", "while Slurm is silent on this node: ask a login node, once" }, { "q", "close the block" },
 }
 for _, l in ipairs{ "Wants attention", { "🙋  !", "waits for your approval" }, { "💬  ?", "asks you a question; amber: it is done, and its last message asks" }, { "🔑  ⚷", "needs a login" }, { "🚧  ↯", "a pull request to fix" }, { "💥  ✗", "failed" }, { "💤  ⚠", "a running job that seems stalled: for half an hour a silent log and almost no CPU use" }, { "🧨  ◷", "less than an hour left" } } do HELP[#HELP + 1] = l end
+function OUT.help(self, f)                             -- with what is running: read when this was loaded, so later changes do not count
+  U.draw_help(self, f, "Cluster", HELP, "esc or ? closes this; j/k and a click go on in the list; J/K scroll")
+  local v = OUT.version
+  if v then f:print(18, 1, S.dim(fit(v, f.width - 18))) end
+end
+function OUT.load_version(self)
+  if OUT.version then return end
+  start(self, "version", { "sh", C.HOME .. "/.config/rex/ide/version.sh", C.HOME .. "/.config/rex", C.which("rex") }, function(out)
+    local l = {}
+    for x in (out or ""):gmatch("[^\n]+") do l[#l + 1] = clean(x) end
+    if #l < 4 then return end
+    OUT.version = ("version %s  ·  commit %s, %s%s  ·  loaded %s%s"):format(l[1], l[2], l[3], tonumber(l[4]) > 0 and " + changes not committed" or "", OUT.loaded, l[5] and "  ·  Rex " .. l[5] or "")
+  end)
+end
+OUT.loaded = os.date("%d %b %H:%M"):gsub("^0", "")
 U.legend(HELP, "hold", "ask", "key", "run", "queue", "ok", "fail", "time", "mem", "cancel", "idle", "new", "edit")
 
 -- Columns for the list: where you put the divider (a share of the width, so it survives a resize), else about a third.
@@ -1854,7 +1869,7 @@ local function draw(self, f)
   local spots = {}
   self.spots = spots
   f = above_box(self, f)
-  if self.help then return U.draw_help(self, f, "Cluster", HELP, "esc or ? closes this; j/k and a click go on in the list; J/K scroll") end
+  if self.help then return OUT.help(self, f) end
   local rest, top = OUT.top(self, f, spots)
   local body, foot = rest:cut_bottom(1)
   local wide = f.width >= WIDE
@@ -1874,7 +1889,7 @@ local function draw(self, f)
   if self.typing then return show_keys(foot, 1, { bg = BAR }, { "enter", "keep the filter" }, { "Esc", "clear" }) end
   local it = current(self)
   local enter = it and (it.held and "approve or deny" or ({ job = "open...", cage = "go into...", agent = "go to pane", pr = "open in..." })[it.kind]) or "open"
-  if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
+  if self.choice then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local keys = { { "enter", enter } }
   FOLD.hint(self, keys)
   if it and it.pr then keys[#keys + 1] = { "d", "gh dash" } elseif it and it.cage then keys[#keys + 1] = it.cage.live and { "s", "new shell" } or { "R", "start again" } elseif it and it.over and not it.ran_cage then keys[#keys + 1] = { "R", "run again" } elseif it and it.agent then keys[#keys + 1] = { "m", it.need and "answer" or "message" }; keys[#keys + 1] = { "o", "its window here" } end
@@ -1895,36 +1910,44 @@ local function has_view(self) return self.view ~= nil end
 
 function OUT.rel_key(self) return self.state.related and { "0-9", "related" } or { "0", "related" } end
 function OUT.presses(self, k) return function() OUT.key(self, { key = k }) end end
-function OUT.item_keys(self)                           -- what works on the item the cursor is on
-  local it, keys = current(self), {}
+function OUT.item_keys(self, it)                       -- what works on that item, or else on the one the cursor is on
+  local keys = {}
+  it = it or current(self)
   local function add(k, what) keys[#keys + 1] = { k, what, OUT.presses(self, k) } end
   if not it then return keys end
-  if it.agent then add("m", it.need and "answer" or "message"); add("o", "its window, here") elseif it.failed or it.pr and it.way then add("m", "hand to an agent") end
+  if it.agent then add("m", it.need and "answer" or "message"); add("o", "its window") elseif it.failed or it.pr and it.way then add("m", "hand over") end
   if it.cage then if it.cage.live then add("s", "new shell") else add("R", "start again") end elseif it.over and not it.ran_cage then add("R", "run again") end
   if it.pr then add("d", "gh dash"); add("t", "tuicr"); add("o", "browser") elseif #OUT.folders(self, it) > 0 then add("t", "diff"); add("d", "gh dash") end
   if OUT.can_end(it) then add("x", "end") end
-  if it.over and not it.past or it.stalled then add("c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear") end
+  if it.over and not it.past or it.stalled or it.ask or it.cage and it.cage.lately then add("c", it.stalled and "not stalled" or it.cleared and "bring back" or "clear") end
   local group, open = FOLD.at(self)
   if group and self.filter == "" then add("space", open and "fold" or "unfold") end
-  if it.project then add("S", "project shell") end
+  if it.project then add("S", "proj. shell") end
   return keys
 end
-function OUT.list_keys(self)
+function OUT.list_keys(self)                          -- the most useful first: what does not fit is left out from the end
   local keys = {}
   local function add(k, what) keys[#keys + 1] = { k, what, OUT.presses(self, k) } end
-  if self.out then add("L", "ask login node") end
-  add("g", self.by_project and "by kind" or "by project"); add("tab", "next section"); add("Z", "fold all"); add("r", "refresh"); add("b", "back"); add("u", "undo clear"); add("v", "one block")
+  if self.out then add("L", "ask login") end
+  OUT.tools(self, keys, true)
+  add("n", "needs you"); add("/", "filter"); add("p", "project"); add("g", self.by_project and "by kind" or "by project"); add("Z", "fold all"); add("tab", "section")
+  add("r", "refresh"); add("b", "back"); add("u", "undo clear")
   return keys
 end
 
-function OUT.lines_of(keys, w)                         -- the keys in lines of that width
-  local lines, x = {}, w
-  for _, k in ipairs(keys) do
-    local n = width(k[1] .. " " .. k[2])
-    if x + n > w then lines[#lines + 1] = {}; x = 1 end
-    table.insert(lines[#lines], k)
-    x = x + n + 3
+-- The keys under the list, as a table of at most that many rows: what works on the item, from a new line what is for the whole
+-- list, as far as it fits. The columns are always as wide, so nothing moves when another item is selected: no key with its
+-- word here may be longer than 13. Returns the rows: { { x, key }, ... }.
+function OUT.grid(own, list, w, rows)
+  local cols, lines = math.max(1, math.floor((w + 3) / 16)), {}
+  local function put(keys, last)
+    for i, k in ipairs(keys) do
+      if (i - 1) % cols == 0 then if #lines == last then return end; lines[#lines + 1] = {} end
+      table.insert(lines[#lines], { 2 + (i - 1) % cols * 16, k })
+    end
   end
+  put(own, rows - 1)
+  put(list, rows)
   return lines
 end
 
@@ -1932,23 +1955,28 @@ local function draw_left(self, f)
   if not has_view(self) then return draw(self, f) end
   self.list_w, self.hidden, self.total = f.width, false, nil
   self.spots = {}
-  local body, foot = f:cut_bottom(1)
-  local item, list = OUT.lines_of(OUT.item_keys(self), f.width), OUT.lines_of(OUT.list_keys(self), f.width)
-  local free = f.height - #self.rows - 4             -- without a blank line, the line across, the keys of the item and the bottom line
-  if not self.typing and free >= 1 then              -- only in lines the list leaves empty; the bottom line stays as it is
-    local n, more = math.min(free, #list, 2), nil
-    body, more = body:cut_bottom(n + 2)
+  local free = f.height - #self.rows - 2             -- without a blank line and the line across
+  if not self.typing and free >= 3 then              -- only in lines the list leaves empty
+    local own = OUT.item_keys(self)
+    table.insert(own, 1, { "enter", "open", OUT.presses(self, "enter") })
+    local lines = OUT.grid(own, OUT.list_keys(self), f.width - 2, 3)
+    local body, more = f:cut_bottom(#lines + 1)
     OUT.rule(more, 1)
-    local at = { 0, body.height, self.spots }
-    if item[1] then show_keys(more, 2, at, unpack(item[1])) end
-    for i = 1, n do show_keys(more, i + 2, at, unpack(list[i])) end
+    for y, l in ipairs(lines) do
+      for _, c in ipairs(l) do
+        local x = more:print(c[1], y + 1, S.key(c[2][1]))
+        x = more:print(x, y + 1, S.dim(" " .. c[2][2]))
+        spot({ 0, body.height, self.spots }, c[1], y + 1, x - 1, y + 1, c[2][3])
+      end
+    end
+    return draw_list(self, body, { 0, 0, self.spots })
   end
+  local body, foot = f:cut_bottom(1)
   draw_list(self, body, { 0, 0, self.spots })
   if self.typing then return show_keys(foot, 1, nil, { "enter", "keep the filter" }, { "Esc", "clear" }) end
   local keys = { { "enter", "open", OUT.presses(self, "enter") } }
   OUT.tools(self, keys)
   if f.width >= 70 then for _, k in ipairs{ { "/", "filter" }, { "p", "project" }, { "n", "needs you" } } do keys[#keys + 1] = { k[1], k[2], OUT.presses(self, k[1]) } end end
-  keys[#keys + 1] = { "?", "keys", OUT.presses(self, "?") }
   show_keys(foot, 1, { 0, f.height - 1, self.spots }, unpack(keys))
 end
 
@@ -1963,12 +1991,12 @@ local function draw_right(view, f)
   if not self then f:print(2, 1, S.dim("The list this belongs to is not there. q closes this pane.")); return end
   view.w, view.h, view.spots = f.width, f.height, {}
   f = above_box(self, f)
-  if self.help then return U.draw_help(self, f, "Cluster", HELP, "esc or ? closes this; j/k and a click go on in the list; J/K scroll") end
+  if self.help then return OUT.help(self, f) end
   local rest, top = OUT.top(self, f, view.spots)
   local body, foot = rest:cut_bottom(1)
   draw_view(self, body, { 0, top, view.spots })
   if self.msg then OUT.say(self, foot, f.width - 2); return end
-  if self.menu then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
+  if self.choice then return show_keys(foot, 1, { bg = BAR }, { "enter", "choose" }, { "j/k", "down, up" }, { "1-9", "choose directly" }, { "Esc", "never mind" }) end
   local it = current(self)
   local keys = { { "j/k", "list" }, { "h/l", "tabs" }, { "J/K", "scroll" }, OUT.rel_key(self) }
   FOLD.hint(self, keys)
@@ -2430,7 +2458,7 @@ local function talk(self, it)
       else m[i] = { t, nil, function(it) answer(self, it, q, i) end } end
     end
     m[#m + 1] = { "go to its pane", nil, function(it) jump(self, it.agent) end, anyway = true }
-    self.menu, self.single, self.scroll = m, true, 0
+    self.choice, self.single, self.scroll = m, true, 0
     return
   end
   local fine, no = box_on(vt, it.agent.app or "")
@@ -2485,7 +2513,7 @@ local function hand_over(self, it)
   for _, b in ipairs(self.panes and self.panes[job or ""] or {}) do add(self.by_key["agent " .. b.id], "in the session that sent it  ·  ") end
   if it.project then for _, x in ipairs(self.items) do if x.agent and x.project == it.project then add(x, "") end end end
   if #m == 0 then self.msg = "no agent is open for " .. (it.project or "this"); return end
-  self.menu, self.single = m, true
+  self.choice, self.single = m, true
 end
 
 -- enter: straight there when there is one thing to do, otherwise a choice on the right side: { label, more, what to do }
@@ -2523,18 +2551,18 @@ local function open_item(self, it)
     m[1] = { "log", "in a floating pane", function(it) open_log(self, it) end }
     if dir then m[2] = { "shell in its folder", dir, function(it) float(self, "shell", run_in(nil, dir)) end } end
   end
-  self.menu, self.single = m, true
+  self.choice, self.single = m, true
 end
 
 local function menu_key(self, k)
-  local m = self.menu
+  local m = self.choice
   local n = tonumber(k)
   if k == "j" or k == "down" then m.cur = m.cur % #m + 1
   elseif k == "k" or k == "up" then m.cur = m.cur < 2 and #m or m.cur - 1
   elseif k == "enter" and not m[m.cur] then return                  -- an answer has to be picked first
   elseif (k == "enter" or n and m[n]) and m.ask and not m.seen and not m[n or m.cur].anyway then self.msg = "answer this one in its pane: it does not fit here in full"
-  elseif k == "enter" or n and m[n] then self.menu = nil; local it = self.by_key[m.key]; if it then m[n or m.cur][3](it) end
-  elseif k == "esc" or k == "q" then self.menu = nil end
+  elseif k == "enter" or n and m[n] then self.choice = nil; local it = self.by_key[m.key]; if it then m[n or m.cur][3](it) end
+  elseif k == "esc" or k == "q" then self.choice = nil end
 end
 
 local function move(self, d)
@@ -2706,6 +2734,7 @@ local function create(self)
   self:set_title("Cluster IDE")
   C.tidy()
   self.host_mem = host_mem()
+  OUT.load_version(self)
   self:every(0.2, function()
     if next(self.jobs_running or {}) then C.collect(self) end
     drain(self)
@@ -2721,7 +2750,7 @@ local function create(self)
     elseif self.msg and os.time() - self.msg_at >= (self.msg == "refreshing..." and 2 or 8) then self.msg, self.msg_seen = nil, nil end
     rebuild(self)
     local it = current(self)
-    if it and not self.want and not self.help and not self.hidden and not self.menu then load_view(self, it) end        -- logs and screens stay live
+    if it and not self.want and not self.help and not self.hidden and not self.choice then load_view(self, it) end        -- logs and screens stay live
     self:redraw()
   end)
   self:every(5, function() load_agents(self) end)
@@ -2743,34 +2772,38 @@ go_to = function(self, key)                       -- a related item, also one th
   if not select_item(self, key) then self.only, self.filter = nil, ""; rebuild(self); select_item(self, key) end
 end
 
-local function key(self, ev)
+local function key(self, ev)                          -- true when it used the key
   local k = ev.text or ev.key
-  if k == "ctrl+c" then return quit(self) end
+  if self.pop and self.pop.view ~= self and self.pop.view ~= self.view then self.pop = nil end      -- its pane was closed
+  if self.pop then OUT.ACT.pop_key(self, k); return true end
+  if k == "ctrl+c" then quit(self); return true end
   if self.typing then
     if k == "enter" then self.typing = false
     elseif k == "esc" then self.typing, self.filter = false, ""
     elseif k == "backspace" then self.filter = self.filter:gsub("[%z\1-\127\194-\244][\128-\191]*$", "")
     elseif ev.text then self.filter = self.filter .. ev.text end
     rebuild(self); touch(self)
-    return self:redraw()
+    self:redraw()
+    return true
   end
   self.msg = nil
   local on_it = current(self)
   if on_it then self.sel, self.touched = on_it.key, true end        -- from the first key on, the selection stays where it is
-  if self.menu then
+  if self.choice then
     local short = on_it and (on_it.pr and k:match("^[dto]$") or on_it.cage and k == "s")
-    if not short then menu_key(self, k); return self:redraw() end
-    self.menu = nil                                -- its shortcuts work with the menu open too
+    if not short then menu_key(self, k); self:redraw(); return true end
+    self.choice = nil                                -- its shortcuts work with the menu open too
   end
   if self.help then                                  -- the list never waits for this page: what moves in it closes the page
     local by = ({ J = "j", K = "k", pgdn = "pgdn", pgup = "pgup", pagedown = "pagedown", pageup = "pageup" })[k]
-    if by and U.MOVE[by] then self.help = self.help + U.MOVE[by]; return self:redraw() end
+    if by and U.MOVE[by] then self.help = self.help + U.MOVE[by]; self:redraw(); return true end
     self.help = nil
-    if not ({ j = 1, k = 1, down = 1, up = 1, home = 1, ["end"] = 1, tab = 1, ["shift+tab"] = 1, n = 1 })[k] then return self:redraw() end
-  elseif U.help_key(self, k) then return self:redraw() end
+    if not ({ j = 1, k = 1, down = 1, up = 1, home = 1, ["end"] = 1, tab = 1, ["shift+tab"] = 1, n = 1 })[k] then self:redraw(); return true end
+  elseif U.help_key(self, k) then self:redraw(); return true end
   local it = current(self)
   local half = 10
-  if k == "q" then return quit(self)
+  local used = true
+  if k == "q" then quit(self); return true
   elseif k == "j" or k == "down" then move(self, 1)
   elseif k == "k" or k == "up" then move(self, -1)
   elseif k == "home" then move(self, -1e6)
@@ -2832,18 +2865,32 @@ local function key(self, ev)
     local dir
     for _, p in ipairs(PROJECTS) do if p.name == it.project then dir = p.paths[1] end end
     if dir then float(self, "shell", run_in(nil, dir)) else self.msg = "this belongs to no project" end
-  end
+  else used = false end                              -- Rex looks for an action with it: one you gave this key, or one that says why not
   settle(self)
   touch(self)
   self:redraw()
+  return used
 end
 
 OUT.key = key
+OUT.ACT = require("ide.actions")
+OUT.current = current
+OUT.select = select_item
+OUT.width = width
+OUT.fit = fit
+OUT.on = on
+OUT.HEX = HEX
+OUT.SEL = SEL
+OUT.BAR = BAR
+function OUT.same(self) return self end
+function OUT.list_width(self) return list_width(self, self.total) end
+function OUT.press(self, k) key(self, { key = k }) end
 
 -- The mouse: a click moves the cursor in the list or in a menu, opens a tab or goes to a related item; the wheel moves the
 -- cursor in the list and scrolls the details. A click on a key in the lines under the list presses that key; no other click
 -- opens, sends or answers anything.
 local function mouse(self, ev, view)                 -- view: the details pane, when it happened there
+  if OUT.ACT.pop_mouse(OUT, self, view or self, ev) then return end
   if self.help then
     if ev.kind == "wheel" then
       if (ev.dy or 0) ~= 0 and (view or not has_view(self)) then return key(self, { key = ev.dy > 0 and "J" or "K" }) end
@@ -2854,7 +2901,7 @@ local function mouse(self, ev, view)                 -- view: the details pane, 
   end
   if ev.kind == "wheel" then
     local dy = ev.dy or 0
-    if dy == 0 or self.menu then return end
+    if dy == 0 or self.choice then return end
     if self.typing then self.typing = false end      -- the filter stays
     local right = view or not has_view(self) and (self.total and ev.x > list_width(self, self.total) or not self.total and self.single)
     return key(self, { key = right and (dy > 0 and "J" or "K") or dy > 0 and "down" or "up" })
@@ -2865,7 +2912,7 @@ local function mouse(self, ev, view)                 -- view: the details pane, 
       self.msg, self.typing = nil, false
       local it = current(self)
       s[5]()
-      if current(self) ~= it then self.menu = nil end                   -- a menu never outlives the item it is about
+      if current(self) ~= it then self.choice = nil end                   -- a menu never outlives the item it is about
       settle(self); touch(self)
       return self:redraw()
     end
@@ -2878,7 +2925,9 @@ local MAIN = rex.block_type{
   description = "Slurm jobs, corral sessions, agents and pull requests in one list, with details beside it.",
   create = create,
   key = key,
-  draw = draw,
+  methods = OUT.ACT.methods(OUT, OUT.same),
+  menu = OUT.ACT.menu(OUT, OUT.same),
+  draw = function(self, f) draw(self, f); OUT.ACT.pop_draw(OUT, self, self, f) end,
 }
 MAIN.on.mouse = function(self, ev) mouse(self, ev) end
 
@@ -2898,9 +2947,12 @@ local LIST = rex.block_type{
   end,
   close = function(self) LISTS[self.id] = nil end,
   key = key,
+  methods = OUT.ACT.methods(OUT, OUT.same),
+  menu = OUT.ACT.menu(OUT, OUT.same),
   draw = function(self, f)
     if not has_view(self) then self.full_w = f.width end
     draw_left(self, f)
+    OUT.ACT.pop_draw(OUT, self, self, f)
   end,
 }
 LIST.on.mouse = function(self, ev) mouse(self, ev) end
@@ -2922,10 +2974,12 @@ local DETAILS = rex.block_type{
   end,
   key = function(self, ev)
     local m, k = master(self), ev.text or ev.key
-    if not m then if k == "q" or k == "ctrl+c" then self:close() end return end
-    key(m, ev)                                       -- every key does the same in both panes
+    if not m then if k == "q" or k == "ctrl+c" then self:close(); return true end return end
+    return key(m, ev)                                -- every key does the same in both panes
   end,
-  draw = draw_right,
+  methods = OUT.ACT.methods(OUT, master),
+  menu = OUT.ACT.menu(OUT, master),
+  draw = function(self, f) draw_right(self, f); local m = master(self); if m then OUT.ACT.pop_draw(OUT, m, self, f) end end,
 }
 DETAILS.on.mouse = function(self, ev)
   local m = master(self)

@@ -370,7 +370,7 @@ function M.menu(self, it, projects, node)
     m[#m + 1] = { "start only", "in " .. where(list[1]), function() begin(self, it, list, false, login) end }
   end
   m[#m + 1] = put
-  self.menu, self.single = m, true
+  self.choice, self.single = m, true
   return m
 end
 -- What the details say about it.

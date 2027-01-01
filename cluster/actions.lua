@@ -42,15 +42,16 @@ for _, a in ipairs{
   }
 end
 
+local ICON = "🦖 "                -- Rex has no icons for panes or actions of our own, but a name can hold one
 local function open_dashboard(ctx)
   if not ctx.session_id then error("no session to open it in", 0) end
-  local ok, err = rex.call("session.new_window", { session_id = ctx.session_id, window_label = "dashboard", layout = { block = { flavor = "com.loulou.ide.list" } } })
+  local ok, err = rex.call("session.new_window", { session_id = ctx.session_id, window_label = ICON .. "dashboard", layout = { block = { flavor = "com.loulou.ide.list" } } })
   if not ok then error(tostring(err), 0) end
 end
 
 rex.action{
   name = "block_dashboard",
-  title = "Open Block: Dashboard",
+  title = ICON .. "Open Block: Dashboard",
   description = "Jobs, corral, agents and pull requests on one screen, in a new window",
   keywords = "rex block open new ide cluster slurm corral agents pull requests overview",
   run = open_dashboard,
@@ -59,7 +60,7 @@ rex.action{
 -- Back to the dashboard from any session: the one in this session first, else the first one found; none open: a new one here.
 rex.action{
   name = "dashboard",
-  title = "Go to Dashboard",
+  title = ICON .. "Go to Dashboard",
   description = "Shows the open dashboard, whatever session it is in; opens one if there is none",
   keywords = "home back ide cluster slurm corral agents pull requests overview",
   run = function(ctx)
